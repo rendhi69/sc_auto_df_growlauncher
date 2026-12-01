@@ -8503,7 +8503,7 @@ end -- end do block for SC DIRT FARM COMPACT DIALOG
 
 
 local function registerNativeBorenStoreUI()
-    if not CFG.enable_native_tabs then return end
+    -- Native UI GL aktif permanen di folder native_ui_gl
     if not addCategory or not addIntoModule then return end
 
     -- Sub-Menu 1: Start & World
@@ -9174,7 +9174,8 @@ end
 OnDrawImGui = onDrawImGui
 
 -- Registrasi UI "Boren Store" saat script di-load (Hanya jika native tabs diaktifkan)
-if CFG.enable_native_tabs then
+if true then
+    CFG.enable_native_tabs = true
     registerNativeBorenStoreUI()
     updatePowerStatusList()
     updateTrashDisplayList()
@@ -9273,20 +9274,17 @@ if sendNotification then
     pcall(sendNotification, "Boren Auto Dirt Farm Siap! Ketik /df di chat game.")
 end
 
--- Otomatis terapkan cheat dan buka dialog saat pertama kali di-run via coroutine (Standar SC Plant)
-local function openInitialDFDialog()
+-- Mode Native GL: Menu utama menempel resmi di kategori "Boren Store" GrowLauncher.
+-- Otomatis terapkan cheat saat startup tanpa membuka popup dialog paksa.
+if STATE then STATE.show_mini_console = false end
+local function initDFNativeCheats()
     safeSleep(200)
     pcall(applyCheatToggles)
-    local openFn = _G.showDFMainDialog or (DLG and DLG.showDFMainDialog)
-    if openFn then pcall(openFn) end
 end
-
 if runCoroutine then
-    pcall(runCoroutine, openInitialDFDialog)
+    pcall(runCoroutine, initDFNativeCheats)
 elseif runThread then
-    pcall(runThread, openInitialDFDialog)
+    pcall(runThread, initDFNativeCheats)
 else
     pcall(applyCheatToggles)
-    local openFn = _G.showDFMainDialog or (DLG and DLG.showDFMainDialog)
-    if openFn then pcall(openFn) end
 end
