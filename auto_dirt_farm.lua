@@ -1876,8 +1876,9 @@ local function collectNearbyFloating(centerX, centerY, customRadius, quickMode, 
                 if curAmt < 200 then
                     local curPx, curPy = getPlayerTilePos()
                     local pDist = (curPx and curPy) and math.max(math.abs(ox - curPx), math.abs(oy - curPy)) or 99
-                    -- collect_range hanya untuk mencari item; dekati sampai jarak 1 tile agar server menerima pickup.
-                    if pDist > 1 then
+                    -- Quick/3-tile mode mengumpulkan dari posisi tengah tanpa mengejar tiap object.
+                    -- Mode normal boleh mendekat agar pickup lebih andal.
+                    if not quickMode and pDist > 1 then
                         moveAdjacentSafe(ox, oy, 1)
                     end
 
@@ -1905,12 +1906,13 @@ local function collectNearbyFloating(centerX, centerY, customRadius, quickMode, 
                         local nowY = math.floor((currentObject.pos.y + 10) / 32)
                         local nowPX, nowPY = getPlayerTilePos()
                         local nowDist = (nowPX and nowPY) and math.max(math.abs(nowX - nowPX), math.abs(nowY - nowPY)) or 99
-                        if nowDist > 1 then
+                        local pickupLimit = quickMode and radius or 1
+                        if not quickMode and nowDist > pickupLimit then
                             moveAdjacentSafe(nowX, nowY, 1)
                             nowPX, nowPY = getPlayerTilePos()
                             nowDist = (nowPX and nowPY) and math.max(math.abs(nowX - nowPX), math.abs(nowY - nowPY)) or 99
                         end
-                        if nowDist > 1 then break end
+                        if nowDist > pickupLimit then break end
 
                         pcall(sendPacketRaw, false, {
                             type  = 11,
