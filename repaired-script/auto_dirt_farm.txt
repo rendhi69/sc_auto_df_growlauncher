@@ -1944,10 +1944,37 @@ local function awaitTileLayerCleared(tx, ty, isFgLayer, maxWaitMs)
     return false
 end
 
+-- Wait only until tile clears or server reports changed damage progress; avoids fixed idle waits.
+local function awaitTileBreakUpdate(tx, ty, isFgLayer, expectedId, previousProgress, maxWaitMs)
+    local function inspect()
+        local ok, t = pcall(getTile, tx, ty)
+        if not ok or not t then return nil end
+        local currentId = isFgLayer and t.fg or t.bg
+        if currentId == 0 or (isFgLayer and (currentId == ITEM.BEDROCK or currentId == ITEM.MAIN_DOOR)) then
+            return "cleared"
+        end
+        if currentId ~= expectedId then return "changed" end
+        if (tonumber(t.progress) or 0) ~= previousProgress then return "progress" end
+        return nil
+    end
+
+    local state = inspect()
+    if state then return state end
+    local waited = 0
+    while STATE.running and waited < maxWaitMs do
+        safeSleep(25)
+        waited = waited + 25
+        state = inspect()
+        if state then return state end
+    end
+    return "timeout"
+end
+
 local ensurePlayerAtRowCorridor = nil
 
 local function breakTileLayerWithLagGuard(tx, ty, isFgLayer, preferredDirX)
     local maxRounds = 5
+    local targetId = nil
     for round = 1, maxRounds do
         if not waitIfPaused() then return false end
         local ok, t = pcall(getTile, tx, ty)
@@ -1958,6 +1985,11 @@ local function breakTileLayerWithLagGuard(tx, ty, isFgLayer, preferredDirX)
         if isFgLayer and (curId == ITEM.BEDROCK or curId == ITEM.MAIN_DOOR) then
             return true
         end
+        if targetId and curId ~= targetId then
+            -- Target berubah di tengah break; jangan lanjut memukul block pengganti.
+            return false
+        end
+        targetId = targetId or curId
 
         local px, py = getPlayerTilePos()
         -- Jangan pindah posisi bila sudah berada di jangkauan punch aman (<= 2 tile) agar Break 3 Tile tidak lompat-lompat!
@@ -1996,41 +2028,48 @@ local function breakTileLayerWithLagGuard(tx, ty, isFgLayer, preferredDirX)
             if stepId == 0 or (isFgLayer and (stepId == ITEM.BEDROCK or stepId == ITEM.MAIN_DOOR)) then
                 return true
             end
+            if stepId ~= targetId then
+                return false -- block berubah: jangan pukul target yang tidak lagi tervalidasi
+            end
             sendRawAction(tx, ty, ITEM.PUNCH)
             safeSleep(CFG.delay_break)
         end
 
-        -- Polling adaptif aman lag (300-500ms) agar update tile dari server selesai diterima
-        local waitWindow = (round == 1) and math.max(300, (CFG.delay_break or 180) * 2)
-            or ((round == 2) and math.max(400, (CFG.delay_break or 180) * 2.5) or math.max(500, (CFG.delay_break or 180) * 3))
-        if awaitTileLayerCleared(tx, ty, isFgLayer, waitWindow) then
-            return true
-        end
+        -- Beri kesempatan server mengirim progress; jangan menunggu timeout penuh bila tile sudah berubah.
+        local breakDelay = math.max(0, tonumber(CFG.delay_break) or 150)
+        local waitWindow = (round == 1) and math.max(125, breakDelay * 1.5)
+            or ((round == 2) and math.max(180, breakDelay * 2) or math.max(250, breakDelay * 2.5))
+        local updateState = awaitTileBreakUpdate(tx, ty, isFgLayer, targetId, prevProgress, waitWindow)
+        if updateState == "cleared" then return true end
+        if updateState == "changed" then return false end
 
-        -- Still intact: bila disconnect saat sedang break, tunggu online kembali lalu pulihkan posisi ke tile ini
-        local wNow = getWorldNameSafe()
-        if wNow == "" or wNow == "EXIT" then
-            if ensureOnlineInWorld and ensureOnlineInWorld(STATE.active_world, STATE.active_door) then
-                if ensurePlayerAtRowCorridor then
-                    ensurePlayerAtRowCorridor(ty, tx, preferredDirX)
-                end
-            else
-                return false
-            end
-        end
-        local okAfter, tAfter = pcall(getTile, tx, ty)
-        local afterProgress = (okAfter and tAfter and tonumber(tAfter.progress)) or 0
-        if round >= 2 and afterProgress <= prevProgress then
-            -- Jika progress macet 0 di putaran >= 3 (indikasi rubberband server), re-sinkronkan posisi di koridor sebelum pukul ulang
-            if round >= 3 and py and math.abs(py - ty) <= 2 then
-                local stepAlt = (tx > 1) and (tx - 1) or (tx + 1)
-                if isTileSafeToStand(stepAlt, py) and (stepAlt ~= tx or py ~= ty) then
-                    moveSafeTo(stepAlt, py)
+        -- Progress baru berarti server sudah menerima pukulan: langsung lanjut ke ronde berikutnya.
+        -- Recovery dan jeda tambahan hanya dilakukan jika tidak ada progress sama sekali.
+        if updateState == "timeout" then
+            local wNow = getWorldNameSafe()
+            if wNow == "" or wNow == "EXIT" then
+                if ensureOnlineInWorld and ensureOnlineInWorld(STATE.active_world, STATE.active_door) then
+                    if ensurePlayerAtRowCorridor then
+                        ensurePlayerAtRowCorridor(ty, tx, preferredDirX)
+                    end
                 else
-                    moveAdjacentSafe(tx, ty, preferredDirX)
+                    return false
                 end
             end
-            safeSleep(140)
+            local okAfter, tAfter = pcall(getTile, tx, ty)
+            local afterProgress = (okAfter and tAfter and tonumber(tAfter.progress)) or 0
+            if round >= 2 and afterProgress <= prevProgress then
+                -- Reposisi hanya bila beberapa ronde beruntun tidak menunjukkan progress.
+                if round >= 3 and py and math.abs(py - ty) <= 2 then
+                    local stepAlt = (tx > 1) and (tx - 1) or (tx + 1)
+                    if isTileSafeToStand(stepAlt, py) and (stepAlt ~= tx or py ~= ty) then
+                        moveSafeTo(stepAlt, py)
+                    else
+                        moveAdjacentSafe(tx, ty, preferredDirX)
+                    end
+                end
+                safeSleep(100)
+            end
         end
     end
 
