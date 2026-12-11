@@ -1860,37 +1860,44 @@ local function collectNearbyFloating(centerX, centerY, customRadius, quickMode, 
 
     for _, obj in pairs(objs) do
         if not STATE.running then break end
-        if obj and obj.pos and obj.id then
+        if obj and obj.pos and obj.id ~= nil and obj.pos.x ~= nil and obj.pos.y ~= nil then
+            local objectID = tonumber(obj.id)
             local ox = math.floor((obj.pos.x + 10) / 32)
             local oy = math.floor((obj.pos.y + 10) / 32)
-            local itemid = obj.itemid or 0
+            local itemid = tonumber(obj.itemid) or 0
             local dist = math.max(math.abs(ox - refX), math.abs(oy - refY))
 
             local spotKey = tostring(ox) .. "," .. tostring(oy)
             -- Lava block (ITEM.LAVA) hanya boleh diambil jika save_lava_block diaktifkan oleh user
             local isLavaBlock = (itemid == ITEM.LAVA)
             local lavaBlockAllowed = isLavaBlock and CFG.save_lava_block
-            if dist <= radius and (not isLavaBlock or lavaBlockAllowed) and (not STATE.df_dropped_spots[spotKey]) then
+            if objectID and itemid > 0 and dist <= radius and (not isLavaBlock or lavaBlockAllowed) and (not STATE.df_dropped_spots[spotKey]) then
                 local curAmt = getInvCount(itemid)
                 if curAmt < 200 then
                     local curPx, curPy = getPlayerTilePos()
                     local pDist = (curPx and curPy) and math.max(math.abs(ox - curPx), math.abs(oy - curPy)) or 99
-                    -- Server Growtopia menolak pickup bila terlalu jauh (> 1 tile bila tidak quick, atau > 2 tile saat quick); hampiri dulu agar item di dalam area collect_range benar-benar terambil!
+                    -- Jarak collect_range hanya membatasi pencarian; pickup tetap harus dekat dengan player.
                     local needWalk = (not quickMode and pDist > 1) or (pDist > 2)
                     if needWalk and isTileSafeToStand(ox, oy) then
                         moveSafeTo(ox, oy)
                     end
-                    -- Sesuai docs structs/game-objects.md: paket type 11 mengirim koord objek (obj.pos.x, obj.pos.y)
-                    pcall(sendPacketRaw, false, {
-                        type  = 11,
-                        value = obj.id,
-                        x     = obj.pos.x,
-                        y     = obj.pos.y,
-                    })
-                    if not quickMode then
-                        safeSleep(20)
+
+                    local beforePickup = getInvCount(itemid)
+                    for attempt = 1, 2 do
+                        -- Kirim ulang hanya jika inventory belum berubah setelah pickup sebelumnya.
+                        pcall(sendPacketRaw, false, {
+                            type  = 11,
+                            value = objectID,
+                            x     = obj.pos.x,
+                            y     = obj.pos.y,
+                        })
+                        safeSleep(quickMode and 40 or 80)
+                        local afterPickup = getInvCount(itemid)
+                        if afterPickup > beforePickup then
+                            collected = collected + 1
+                            break
+                        end
                     end
-                    collected = collected + 1
                 end
             end
         end
@@ -6621,8 +6628,12 @@ local function validateAndRepairFullDFLayout(worldName, activeDoorID, doorX, doo
 
         local breakLeft, platHoles = _IO.inspectFullDFLayout(doorX, doorY)
         if breakLeft == 0 and platHoles == 0 then
-            addLog("Deteksi Layout DF OK: Semua break bersih & platform rapi!")
-            return true
+            -- Hitungan inspeksi parsial bukan gerbang sukses; hanya validasi penuh boleh meloloskan world.
+            if _IO.isDFWorldCompleted(doorX, doorY) then
+                addLog("Deteksi Layout DF OK: Validasi penuh berhasil (break, platform, penghalang, dan security sesuai konfigurasi).")
+                return true
+            end
+            addLog("Inspeksi parsial bersih, tetapi validasi penuh masih gagal; lanjutkan siklus pemeriksaan/perbaikan.")
         end
 
         addLog(string.format("Deteksi Layout DF #%d: Sisa/Penghalang=%d tile | Platform Bolong=%d tile -> Perbaiki otomatis...", cycle, breakLeft, platHoles))
@@ -6795,6 +6806,18 @@ end
 
 local function startAutoDF()
     if STATE.running then return end
+
+    -- Beberapa versi/runtime GL tidak menyediakan runCoroutine; gunakan runThread bila ada.
+    local runner = (type(runCoroutine) == "function" and runCoroutine)
+        or (type(runThread) == "function" and runThread)
+    if not runner then
+        setStatus("Gagal Mulai", "Growlauncher tidak menyediakan runCoroutine atau runThread.")
+        if sendNotification then
+            pcall(sendNotification, "Gagal mulai bot: fungsi runCoroutine/runThread tidak tersedia.")
+        end
+        return
+    end
+
     ensureRuntimeHooks()
     STATE.running = true
     STATE.paused  = false
@@ -6802,7 +6825,7 @@ local function startAutoDF()
     if editToggle then pcall(editToggle, "df_run_power", true) end
     if updatePowerStatusList then pcall(updatePowerStatusList) end
 
-    local okCoro, errCoro = pcall(runCoroutine, function()
+    local okCoro, errCoro = pcall(runner, function()
         _IO.syncInputsFromGL()
         setStatus("Bot Berjalan", "Auto Dirt Farm by Boren Store aktif...")
         logInventoryDiagnostic({ ITEM.WORLD_LOCK, ITEM.SMALL_LOCK, ITEM.JAMMER, CFG.id_door_itemid, CFG.blocker_door_itemid }, "Start")

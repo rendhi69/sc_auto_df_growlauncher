@@ -59,10 +59,12 @@ local function makeAntiCacheTag()
 end
 
 local ONLINE_URLS = {
+    -- Branch kerja berisi perbaikan terbaru. Main tetap menjadi fallback bila branch belum tersedia.
+    "https://raw.githubusercontent.com/rendhi69/sc_auto_df_growlauncher/arena/a117b4c8-sc-auto-df-growlauncher/auto_dirt_farm.lua",
+    "https://raw.githubusercontent.com/rendhi69/sc_auto_df_growlauncher/refs/heads/arena/a117b4c8-sc-auto-df-growlauncher/auto_dirt_farm.lua",
+    "https://cdn.jsdelivr.net/gh/rendhi69/sc_auto_df_growlauncher@arena/a117b4c8-sc-auto-df-growlauncher/auto_dirt_farm.lua",
     "https://raw.githubusercontent.com/rendhi69/sc_auto_df_growlauncher/main/auto_dirt_farm.lua",
     "https://cdn.jsdelivr.net/gh/rendhi69/sc_auto_df_growlauncher@main/auto_dirt_farm.lua",
-    "https://raw.githubusercontent.com/rendhi69/sc_auto_df_growlauncher/refs/heads/main/auto_dirt_farm.lua",
-    "https://fastly.jsdelivr.net/gh/rendhi69/sc_auto_df_growlauncher@main/auto_dirt_farm.lua",
     "https://raw.githubusercontent.com/rendhi69/sc_auto_df_growlauncher/main/auto_dirt_farm.lua?v=" .. makeAntiCacheTag(),
 }
 
