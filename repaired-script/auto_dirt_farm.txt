@@ -6824,6 +6824,17 @@ end
 
 local function startAutoDF()
     if STATE.running then return end
+
+    local runner = (type(runCoroutine) == "function" and runCoroutine)
+        or (type(runThread) == "function" and runThread)
+    if not runner then
+        setStatus("Gagal Mulai", "Growlauncher tidak menyediakan runCoroutine atau runThread.")
+        if sendNotification then
+            pcall(sendNotification, "Gagal mulai bot: fungsi runCoroutine/runThread tidak tersedia.")
+        end
+        return
+    end
+
     ensureRuntimeHooks()
     STATE.running = true
     STATE.paused  = false
@@ -6831,7 +6842,7 @@ local function startAutoDF()
     if editToggle then pcall(editToggle, "df_run_power", true) end
     if updatePowerStatusList then pcall(updatePowerStatusList) end
 
-    local okCoro, errCoro = pcall(runCoroutine, function()
+    local okCoro, errCoro = pcall(runner, function()
         _IO.syncInputsFromGL()
         setStatus("Bot Berjalan", "Auto Dirt Farm by Boren Store aktif...")
         logInventoryDiagnostic({ ITEM.WORLD_LOCK, ITEM.SMALL_LOCK, ITEM.JAMMER, CFG.id_door_itemid, CFG.blocker_door_itemid }, "Start")
@@ -8177,60 +8188,16 @@ if true then
     updateSeedStorageDisplayList()
 end
 
--- Daftarkan setOnValue untuk semua alias UI agar tombol/input merespons di semua versi Growlauncher
-registerSingleAlias = function(aliasName)
-    if not setOnValue or not aliasName or aliasName == "" then return end
-    pcall(setOnValue, aliasName, function(a1, a2, a3)
-        if a2 == aliasName then
-            OnValue(a1, a2, a3)
-        elseif a1 == aliasName then
-            OnValue(0, a1, a2)
-        else
-            OnValue(0, aliasName, a1)
-        end
-    end)
-end
+-- GL 7.0.38 mendispatch value lewat hook onvalue; setOnValue bukan API native terdaftar.
+-- Ekspor callback dengan ejaan yang dipakai runtime, lalu daftarkan satu hook resmi.
+_G.OnValue = OnValue
+_G.onValue = OnValue
+_G.onvalue = OnValue
 
-local ALL_UI_ALIASES = {
-    "df_run_power", "df_pause_toggle",
-    "df_wl_edit_world", "df_wl_edit_door", "df_wl_edit_del", "df_btn_wl_apply", "df_btn_wl_live",
-    "df_manual_world_input", "df_manual_door_input",
-    "df_btn_fill_cur_world", "df_btn_add_world", "df_btn_clear_worlds",
-    "df_world_file", "df_btn_save_worlds", "df_btn_load_worlds",
-    "df_world_random", "df_random_target", "df_random_len", "df_random_num",
-    "df_ignore_lock", "df_use_wl", "df_wl_public",
-    "df_use_sl", "df_sl_ignore", "df_sl_public",
-    "df_use_jammer", "df_use_id_door", "df_pick_id_door", "df_door_id", "df_door_label", "df_delay_tele_door",
-    "df_use_blocker", "df_pick_blocker",
-    "df_pack_w", "df_pack_d", "df_btn_fill_cur_tool", "df_btn_add_tool_direct", "df_btn_clear_tool_direct",
-    "df_tl_edit_world", "df_tl_edit_door", "df_tl_edit_del", "df_btn_tl_apply", "df_btn_tl_live",
-    "df_seed_w", "df_seed_d", "df_btn_fill_cur_seed", "df_btn_add_seed_direct", "df_btn_clear_seed_direct",
-    "df_sl_edit_world", "df_sl_edit_door", "df_sl_edit_del", "df_btn_sl_apply", "df_btn_sl_live",
-    "df_seed_thresh", "df_save_dirt", "df_save_cave", "df_save_lava", "df_save_rock", "df_save_lava_block",
-    "df_use_custom_save", "df_pick_save_item", "df_btn_test_drop",
-    "df_auto_collect", "df_collect_range", "df_auto_reconnect", "df_anti_lava", "df_modfly",
-    "df_clear_sides", "df_delay_sides", "df_break_3_mode", "df_break_cave", "df_break_lava", "df_break_rock",
-    "df_build_upper", "df_auto_farm", "df_max_plant_dirt",
-    "df_use_platform", "df_pick_platform", "df_plat_left", "df_plat_right",
-    "df_auto_trash", "df_trash_thresh", "df_pick_trash_item", "df_btn_add_trash", "df_btn_rem_trash", "df_btn_view_trash", "df_btn_reset_trash",
-    "df_delay_break", "df_delay_place", "df_delay_walk", "df_delay_warp",
-    "df_btn_view_status", "df_btn_open_console", "df_btn_clear_console", "df_btn_refresh_bag",
-}
-
-if setOnValue then
-    for _, aliasName in ipairs(ALL_UI_ALIASES) do
-        registerSingleAlias(aliasName)
-    end
-    for i = 1, #(CFG.world_list or {}) do registerSingleAlias("df_wl_pick_" .. tostring(i)) end
-    for i = 1, #(CFG.storage_tool_list or {}) do registerSingleAlias("df_tl_pick_" .. tostring(i)) end
-    for i = 1, #(CFG.storage_seed_list or {}) do registerSingleAlias("df_sl_pick_" .. tostring(i)) end
+if type(addHook) == "function" then
+    pcall(addHook, OnValue, "onvalue")
 end
-
--- Daftarkan hook onvalue (sesuai docs/hooks/index.md: addHook lalu applyHook)
-if addHook then
-    pcall(addHook, onValue, "onvalue")
-end
-if applyHook then
+if type(applyHook) == "function" then
     pcall(applyHook)
 end
 end
