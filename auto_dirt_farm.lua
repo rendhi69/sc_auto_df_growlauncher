@@ -1668,7 +1668,28 @@ local function moveSafeTo(tx, ty)
     local pFn = FindPath or findPath
     if not pFn then return false end
 
-    local CHUNK_LIMIT = 5 -- Hop pendek (5 block) agar gerakan natural & aman saat lag
+    -- Hybrid: coba native FindPath langsung ke tujuan aman satu kali dahulu.
+    -- Jika tidak mencapai tujuan dengan cepat, lanjutkan algoritma hop lama sebagai fallback.
+    local startX, startY = getPlayerTilePos()
+    if startX and startY then
+        local startDist = math.max(math.abs(tx - startX), math.abs(ty - startY))
+        if startDist == 0 then return true end
+        if isTileSafeToStand(tx, ty) then
+            pcall(pFn, tx, ty)
+            local directWaitMax = math.max(250, math.min(900, startDist * 20))
+            local directWaited = 0
+            while STATE.running and directWaited < directWaitMax do
+                local directX, directY = getPlayerTilePos()
+                if directX and directY and math.max(math.abs(tx - directX), math.abs(ty - directY)) <= 1 then
+                    return true
+                end
+                safeSleep(25)
+                directWaited = directWaited + 25
+            end
+        end
+    end
+
+    local CHUNK_LIMIT = 5 -- Fallback per-hop bila FindPath langsung gagal/terhalang
 
     -- Waypoint wajib tile yang bisa diinjak; titik garis lurus sering jatuh di dirt/rock padat
     local function nearestFree(cx, cy)
