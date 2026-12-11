@@ -1876,28 +1876,56 @@ local function collectNearbyFloating(centerX, centerY, customRadius, quickMode, 
                 if curAmt < 200 then
                     local curPx, curPy = getPlayerTilePos()
                     local pDist = (curPx and curPy) and math.max(math.abs(ox - curPx), math.abs(oy - curPy)) or 99
-                    -- Jarak collect_range hanya membatasi pencarian; pickup tetap harus dekat dengan player.
-                    local needWalk = (not quickMode and pDist > 1) or (pDist > 2)
-                    if needWalk and isTileSafeToStand(ox, oy) then
-                        moveSafeTo(ox, oy)
+                    -- collect_range hanya untuk mencari item; dekati sampai jarak 1 tile agar server menerima pickup.
+                    if pDist > 1 then
+                        moveAdjacentSafe(ox, oy, 1)
                     end
 
                     local beforePickup = getInvCount(itemid)
+                    local pickedUp = false
                     for attempt = 1, 2 do
-                        -- Kirim ulang hanya jika inventory belum berubah setelah pickup sebelumnya.
+                        -- Refresh daftar object agar tidak mengirim ulang posisi/UID dari snapshot yang sudah kedaluwarsa.
+                        local freshObjects = getWorldObjectsSafe()
+                        local currentObject = nil
+                        if freshObjects then
+                            for _, candidate in pairs(freshObjects) do
+                                if candidate and tonumber(candidate.id) == objectID then
+                                    currentObject = candidate
+                                    break
+                                end
+                            end
+                        end
+                        if not currentObject or not currentObject.pos or currentObject.pos.x == nil or currentObject.pos.y == nil then
+                            safeSleep(150)
+                            if getInvCount(itemid) > beforePickup then pickedUp = true end
+                            break
+                        end
+
+                        local nowX = math.floor((currentObject.pos.x + 10) / 32)
+                        local nowY = math.floor((currentObject.pos.y + 10) / 32)
+                        local nowPX, nowPY = getPlayerTilePos()
+                        local nowDist = (nowPX and nowPY) and math.max(math.abs(nowX - nowPX), math.abs(nowY - nowPY)) or 99
+                        if nowDist > 1 then
+                            moveAdjacentSafe(nowX, nowY, 1)
+                            nowPX, nowPY = getPlayerTilePos()
+                            nowDist = (nowPX and nowPY) and math.max(math.abs(nowX - nowPX), math.abs(nowY - nowPY)) or 99
+                        end
+                        if nowDist > 1 then break end
+
                         pcall(sendPacketRaw, false, {
                             type  = 11,
                             value = objectID,
-                            x     = obj.pos.x,
-                            y     = obj.pos.y,
+                            x     = currentObject.pos.x,
+                            y     = currentObject.pos.y,
                         })
-                        safeSleep(quickMode and 40 or 80)
-                        local afterPickup = getInvCount(itemid)
-                        if afterPickup > beforePickup then
-                            collected = collected + 1
+                        -- Tunggu sinkronisasi server lebih lama dari satu frame sebelum menyimpulkan pickup gagal.
+                        safeSleep(quickMode and 120 or 180)
+                        if getInvCount(itemid) > beforePickup then
+                            pickedUp = true
                             break
                         end
                     end
+                    if pickedUp then collected = collected + 1 end
                 end
             end
         end
