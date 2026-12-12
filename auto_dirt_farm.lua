@@ -1668,23 +1668,26 @@ local function moveSafeTo(tx, ty)
     local pFn = FindPath or findPath
     if not pFn then return false end
 
-    -- Hybrid: coba native FindPath langsung ke tujuan aman satu kali dahulu.
-    -- Jika tidak mencapai tujuan dengan cepat, lanjutkan algoritma hop lama sebagai fallback.
+    -- Hybrid cepat: panggil native FindPath langsung ke tujuan aman tanpa jeda pra-jalan.
+    -- FindPath biasanya menyelesaikan gerakannya sendiri; beri satu jendela verifikasi singkat,
+    -- lalu pakai hop lama hanya jika tujuan belum tercapai.
     local startX, startY = getPlayerTilePos()
     if startX and startY then
         local startDist = math.max(math.abs(tx - startX), math.abs(ty - startY))
         if startDist == 0 then return true end
         if isTileSafeToStand(tx, ty) then
-            pcall(pFn, tx, ty)
-            local directWaitMax = math.max(250, math.min(900, startDist * 20))
-            local directWaited = 0
-            while STATE.running and directWaited < directWaitMax do
-                local directX, directY = getPlayerTilePos()
-                if directX and directY and math.max(math.abs(tx - directX), math.abs(ty - directY)) <= 1 then
-                    return true
+            local okDirect = pcall(pFn, tx, ty)
+            if okDirect then
+                local directWaitMax = 160
+                local directWaited = 0
+                while STATE.running and directWaited < directWaitMax do
+                    local directX, directY = getPlayerTilePos()
+                    if directX and directY and math.max(math.abs(tx - directX), math.abs(ty - directY)) <= 1 then
+                        return true
+                    end
+                    safeSleep(10)
+                    directWaited = directWaited + 10
                 end
-                safeSleep(25)
-                directWaited = directWaited + 25
             end
         end
     end
