@@ -530,11 +530,14 @@ local CFG = {
     custom_save_itemid  = tonumber(loadPref("custom_save_itemid", 3)) or 3,
 
     -- DF Construction & Safety Options
-    auto_collect        = loadPref("auto_collect", true),
-    collect_range       = tonumber(loadPref("collect_range", 3)) or 3,
-    use_anti_lava       = loadPref("use_anti_lava", true),
-    use_modfly          = loadPref("use_modfly", true),
-    auto_reconnect      = loadPref("auto_reconnect", true),
+    auto_collect          = loadPref("auto_collect", true),
+    collect_range         = tonumber(loadPref("collect_range", 3)) or 3,
+    use_anti_lava         = loadPref("use_anti_lava", true),
+    use_modfly            = loadPref("use_modfly", true),
+    use_gl_teleport       = loadPref("use_gl_teleport", true),
+    use_gl_fast_break     = loadPref("use_gl_fast_break", true),
+    use_gl_autofarm_boost = loadPref("use_gl_autofarm_boost", true),
+    auto_reconnect        = loadPref("auto_reconnect", true),
     clear_sides         = loadPref("clear_sides", true),
     break_3_mode        = loadPref("break_3_mode", true),
     break_cave_bg       = loadPref("break_cave_bg", true),
@@ -1541,18 +1544,21 @@ local function isOnMainDoor()
     return false
 end
 
+local function editToggleAliases(aliases, state)
+    if not editToggle then return end
+    for _, alias in ipairs(aliases) do
+        pcall(editToggle, alias, state == true)
+    end
+end
+
 local function setAutoCollectActive(enabled)
     if not editToggle then return end
     if enabled then
-        pcall(editToggle, "Anti Collect", false)
-        pcall(editToggle, "Anti-Collect", false)
-        pcall(editToggle, "Auto Collect", true)
-        pcall(editToggle, "AutoCollect", true)
+        editToggleAliases({ "Anti Collect", "Anti-Collect" }, false)
+        editToggleAliases({ "Auto Collect", "AutoCollect" }, true)
     else
-        pcall(editToggle, "Auto Collect", false)
-        pcall(editToggle, "AutoCollect", false)
-        pcall(editToggle, "Anti Collect", true)
-        pcall(editToggle, "Anti-Collect", true)
+        editToggleAliases({ "Auto Collect", "AutoCollect" }, false)
+        editToggleAliases({ "Anti Collect", "Anti-Collect" }, true)
     end
 end
 
@@ -1566,13 +1572,23 @@ local function applyCheatToggles()
     if CFG.use_anti_lava or CFG.anti_lava then
         CFG.use_anti_lava = true
         CFG.anti_lava = true
-        pcall(editToggle, "Anti Lava", true)
-        pcall(editToggle, "No Lava", true)
+        editToggleAliases({ "Anti Lava", "No Lava" }, true)
     end
     if CFG.auto_reconnect then
-        pcall(editToggle, "Auto Reconnect", true)
-        pcall(editToggle, "AutoReconnect", true)
-        pcall(editToggle, "Reconnect", true)
+        editToggleAliases({ "Auto Reconnect", "AutoReconnect", "Reconnect" }, true)
+    end
+    if CFG.use_gl_fast_break then
+        editToggleAliases({ "Fast Break", "FastBreak", "cheat_fastbreak", "cheat_fast_break" }, true)
+    end
+    if CFG.use_gl_autofarm_boost then
+        -- Matikan Break & Place terlebih dahulu, baru nyalakan Auto Farm untuk ambil Fast Break-nya saja
+        editToggleAliases({
+            "Auto Break", "AutoBreak", "Auto Farm Break",
+            "Auto Place", "AutoPlace", "Auto Farm Place",
+            "cheat_autofarm_break", "cheat_autofarm_place",
+            "cheat_config_autofarm_break", "cheat_config_autofarm_place",
+        }, false)
+        editToggleAliases({ "Auto Farm", "AutoFarm", "cheat_autofarm", "cheat_auto_farm" }, true)
     end
     if CFG.auto_collect and not STATE.saving_storage then
         setAutoCollectActive(true)
@@ -1581,22 +1597,29 @@ local function applyCheatToggles()
     end
 end
 
+local function cleanupCheatTogglesOnStop()
+    if not editToggle then return end
+    editToggleAliases({
+        "Auto Farm", "AutoFarm", "cheat_autofarm", "cheat_auto_farm",
+        "Fast Break", "FastBreak", "cheat_fastbreak", "cheat_fast_break",
+        "Auto Break", "AutoBreak", "Auto Farm Break",
+        "Auto Place", "AutoPlace", "Auto Farm Place",
+    }, false)
+end
+
 -- ============================================================================
 -- 5. SAFE MOVEMENT, ANTI-LAVA COLLISION & AUTO COLLECT FLOATING ITEMS
 -- ============================================================================
 
 local function isProtectedEnclosure(tx, ty, doorX, doorY)
     if not doorX or not doorY then return false end
-    -- Layout (M = Main Door):
-    --   D  S  J     D = Door ID, S = Small Lock, J = Jammer
-    --   H  M  H     H = House Entrance
-    --   W  B  .     W = World Lock, B = Bedrock
+    -- Layout Awal DF (M = White Door / Main Door):
+    --   J  S  D     J = Signal Jammer, S = Small Lock, D = Door ID (Pojok Kanan)
+    --   H  M  W     H = Penghalang (Kiri), M = White Door, W = World Lock (Kanan)
+    --   .  B  .     B = Bedrock (Bawah White Door)
     local dx, dy = tx - doorX, ty - doorY
     if dx >= -1 and dx <= 1 and dy >= -1 and dy <= 0 then return true end
     if dx == 0 and dy == 1 then return true end
-    if dx == -1 and dy == 1 then return true end
-    -- Kompatibilitas layout lama
-    if dx == -2 and dy == 0 then return true end
     return false
 end
 
@@ -1668,9 +1691,36 @@ local function moveSafeTo(tx, ty)
     local pFn = FindPath or findPath
     if not pFn then return false end
 
-    local CHUNK_LIMIT = 5 -- Hop pendek (5 block) agar gerakan natural & aman saat lag
+    -- Mode 1: Teleport GrowLauncher langsung via FindPath(tx, ty) -> step 7 tile ("Teleporting into x: .. y: ..")
+    if CFG.use_gl_teleport ~= false then
+        pcall(pFn, tx, ty)
+        local distTotal = math.max(math.abs((px or tx) - tx), math.abs((py or ty) - ty))
+        local maxDirectWait = math.max(250, math.min(4500, distTotal * 90))
+        local waited = 0
+        local stallMs = 0
+        local lastX, lastY = px, py
+        while waited < maxDirectWait and STATE.running do
+            safeSleep(30)
+            waited = waited + 30
+            local nx, ny = getPlayerTilePos()
+            if nx == tx and ny == ty then
+                return true
+            end
+            if nx == lastX and ny == lastY then
+                stallMs = stallMs + 30
+                if stallMs >= 360 then break end
+            else
+                lastX, lastY = nx, ny
+                stallMs = 0
+            end
+        end
+        local ax, ay = getPlayerTilePos()
+        if ax == tx and ay == ty then return true end
+    end
 
-    -- Waypoint wajib tile yang bisa diinjak; titik garis lurus sering jatuh di dirt/rock padat
+    -- Fallback / Step-Hop: Gunakan hop 7 tile & nearestFree bila jalur terhalang block/lava
+    local CHUNK_LIMIT = 7
+
     local function nearestFree(cx, cy)
         for r = 0, 3 do
             for oy = -r, r do
@@ -1712,12 +1762,12 @@ local function moveSafeTo(tx, ty)
             end
 
             local stepDist = math.max(math.abs(curX - stepX), math.abs(curY - stepY))
-            local walkDelay = math.max(110, tonumber(CFG.delay_walk) or 160)
-            -- TELEPORT per hop dengan jeda SEBELUM teleport mengikuti slider "Delay Jalan" (jitter 20%)
-            safeSleep(math.floor(walkDelay * (0.85 + math.random() * 0.35)))
+            local walkDelay = math.max(80, tonumber(CFG.delay_walk) or 160)
+            if CFG.use_gl_teleport == false then
+                safeSleep(math.floor(walkDelay * (0.85 + math.random() * 0.35)))
+            end
             if not STATE.running then break end
             pcall(pFn, stepX, stepY)
-            -- Tunggu pergerakan segmen hop dengan polling ramah CPU
             local waited = 0
             local maxWait = math.max(140, math.min(1500, stepDist * 70))
             while waited < maxWait and STATE.running do
@@ -1730,21 +1780,21 @@ local function moveSafeTo(tx, ty)
             end
 
             local npx, npy = getPlayerTilePos()
-            if npx == tx and npy == ty then safeSleep(math.floor(walkDelay * 0.85)); return true end
+            if npx == tx and npy == ty then return true end
             if npx == curX and npy == curY then
-                stuck = stuck + 1 -- tidak bergerak: coba langsung ke target, lalu menyerah
+                stuck = stuck + 1
                 if stuck >= 3 or (direct and stuck >= 2) then break end
             else
                 stuck = 0
                 if direct and npx and npy and math.abs(npx - tx) <= 1 and math.abs(npy - ty) <= 1 then
-                    safeSleep(math.floor(walkDelay * 0.85))
                     break
                 end
             end
             hops = hops + 1
             if hops >= maxHops then break end
-            -- Jeda SETELAH tiap teleport agar tidak memicu avoid bannable
-            safeSleep(math.floor(walkDelay * 1.5 * (0.85 + math.random() * 0.35)))
+            if CFG.use_gl_teleport == false then
+                safeSleep(math.floor(walkDelay * 1.2))
+            end
         end
     end
 
@@ -3681,9 +3731,8 @@ local function inspectWorldSecurityState(doorX, doorY)
     if not doorX or not doorY then return info end
 
     -- 1. Check World Lock:
-    -- Standar Asli Dirt Farm: (doorX + 1, doorY) [kanan White Door]
-    -- Fallback toleransi: (doorX - 2, doorY)
-    for _, offset in ipairs({ { -1, 1 }, { 1, 0 }, { -2, 0 } }) do
+    -- Bentuk Awal DF: (doorX + 1, doorY) [kanan White Door]
+    for _, offset in ipairs({ { 1, 0 }, { -1, 1 }, { -2, 0 } }) do
         local checkX = doorX + offset[1]
         local checkY = doorY + offset[2]
         if checkX >= 0 and checkX <= 99 and checkY >= 0 and checkY <= 59 then
@@ -3716,8 +3765,8 @@ local function inspectWorldSecurityState(doorX, doorY)
     end
 
     -- 2. Check Signal Jammer:
-    -- Standar Asli Dirt Farm: (doorX - 1, doorY - 1) [kiri-atas White Door]
-    for _, offset in ipairs({ { 1, -1 }, { -1, -1 }, { -1, 0 } }) do
+    -- Bentuk Awal DF: (doorX - 1, doorY - 1) [kiri Small Lock]
+    for _, offset in ipairs({ { -1, -1 }, { 1, -1 }, { -1, 0 } }) do
         local checkX = doorX + offset[1]
         local checkY = doorY + offset[2]
         if checkX >= 0 and checkX <= 99 and checkY >= 0 and checkY <= 59 then
@@ -3732,7 +3781,7 @@ local function inspectWorldSecurityState(doorX, doorY)
     end
 
     -- 3. Check Small Lock:
-    -- Standar Asli Dirt Farm: (doorX, doorY - 1) [tepat di atas White Door]
+    -- Bentuk Awal DF: (doorX, doorY - 1) [tepat di atas White Door]
     for _, offset in ipairs({ { 0, -1 } }) do
         local checkX = doorX + offset[1]
         local checkY = doorY + offset[2]
@@ -3747,30 +3796,25 @@ local function inspectWorldSecurityState(doorX, doorY)
         end
     end
 
-    -- Layout lama: lock berada tepat di kanan Main Door. World seperti ini tidak diubah.
-    do
-        local ok, t = pcall(getTile, doorX + 1, doorY)
-        info.legacy = (ok and t and (t.fg == ITEM.WORLD_LOCK or OTHER_LOCKS[t.fg])) and true or false
-    end
+    info.legacy = false
 
-    -- 4. Check House Entrance di kiri & kanan Main Door
+    -- 4. Check Penghalang di kiri White Door (doorX - 1, doorY)
     local function isBlockerAt(x, y)
         if x < 0 or x > 99 then return false end
         local ok, t = pcall(getTile, x, y)
         return (ok and t and (t.fg == CFG.blocker_door_itemid or KNOWN_BLOCKER_IDS[t.fg])) and true or false
     end
     info.has_left_blocker  = isBlockerAt(doorX - 1, doorY)
-    info.has_right_blocker = isBlockerAt(doorX + 1, doorY)
-    info.has_blocker = info.legacy or (info.has_left_blocker and info.has_right_blocker)
+    info.has_right_blocker = false
+    info.has_blocker = info.has_left_blocker
 
-    -- 5. Check Door ID di kiri-atas Main Door
-    if doorX >= 1 and doorY >= 1 then
-        local ok, t = pcall(getTile, doorX - 1, doorY - 1)
+    -- 5. Check Door ID di pojok kanan (doorX + 1, doorY - 1)
+    if doorX <= 98 and doorY >= 1 then
+        local ok, t = pcall(getTile, doorX + 1, doorY - 1)
         if ok and t and (t.fg == CFG.id_door_itemid or KNOWN_ID_DOOR_IDS[t.fg]) then
             info.has_id_door = true
         end
     end
-    if info.legacy then info.has_id_door = true end
 
     local wlOk  = (not CFG.use_wl) or info.has_wl
     local slOk  = (not CFG.use_sl) or info.has_sl
@@ -4294,11 +4338,8 @@ local function ensureToolsFromStorage(existingSec, returnWorld, returnDoor)
     if CFG.use_id_door and not (existingSec and existingSec.has_id_door) then
         addNeed(CFG.id_door_itemid, 1, "Door ID")
     end
-    if CFG.use_blocker_door and not (existingSec and existingSec.has_blocker) then
-        local n = 2
-        if existingSec and existingSec.has_left_blocker then n = n - 1 end
-        if existingSec and existingSec.has_right_blocker then n = n - 1 end
-        addNeed(CFG.blocker_door_itemid, n, "House Entrance")
+    if CFG.use_blocker_door and not (existingSec and existingSec.has_left_blocker) then
+        addNeed(CFG.blocker_door_itemid, 1, "Penghalang")
     end
     if CFG.use_platform and (CFG.plat_left or CFG.plat_right) then
         local platID = (CFG.platform_itemid and CFG.platform_itemid > 0) and CFG.platform_itemid or ITEM.WOOD_PLATFORM
@@ -5051,12 +5092,12 @@ local function checkAndConfigureDoorID(doorX, doorY)
     local targetID = tostring(CFG.door_id or "DF"):gsub("%s+", "")
     local targetLabel = tostring(CFG.door_label or targetID)
     if targetID == "" then return "" end
-    if not doorX or not doorY or doorX < 1 or doorY < 1 then return "" end
-    local dX, dY = doorX - 1, doorY - 1
-    local standX = math.max(0, doorX - 2)
+    if not doorX or not doorY or doorX > 98 or doorY < 1 then return "" end
+    local dX, dY = doorX + 1, doorY - 1
+    local standX = math.min(99, doorX + 2)
 
     local teleWait = math.max(300, tonumber(CFG.delay_tele_door) or 1500)
-    setStatus("Jeda Door ID", string.format("Jeda %d ms sebelum cek Door ID di (%d, %d)...", teleWait, dX, dY))
+    setStatus("Jeda Door ID", string.format("Jeda %d ms sebelum cek Door ID di pojok kanan (%d, %d)...", teleWait, dX, dY))
     safeSleep(teleWait)
     if CFG.use_modfly and editToggle then pcall(editToggle, "ModFly", true) end
     safeSleep(150)
@@ -5070,8 +5111,8 @@ local function checkAndConfigureDoorID(doorX, doorY)
     local needPlace = (not ok0) or (not t0) or (t0.fg ~= CFG.id_door_itemid and not KNOWN_ID_DOOR_IDS[t0.fg])
 
     if needPlace then
-        setStatus("Pasang Door ID", string.format("Menaruh Door di (%d, %d)", dX, dY))
-        breakTileCompletely(dX, dY, true, false, -1)
+        setStatus("Pasang Door ID", string.format("Menaruh Door ID di pojok kanan (%d, %d)", dX, dY))
+        breakTileCompletely(dX, dY, true, false, 1)
         if not placeAndValidateSecurityTile(dX, dY, CFG.id_door_itemid, "Door ID", standX, dY) then return "" end
         safeSleep(300)
         validateAndEditDoorTile(dX, dY, targetID, targetLabel, standX, dY)
@@ -5095,25 +5136,19 @@ local function checkAndConfigureDoorID(doorX, doorY)
     return targetID
 end
 
--- Stage A: Setup Locks, Jammer, Door ID & Blocker Doors (Standar Murni Auto Dirt Farm)
--- VALIDASI: Jika sudah terpasang, otomatis skip pembuatan ulang & langsung lanjut proses DF!
+-- Stage A: Setup Locks, Jammer, Door ID & Penghalang (Bentuk Awal: Kanan WL, Kiri Penghalang, Atas SL, Kiri SL Jammer, Pojok Kanan Door ID)
 local function setupWorldLocks(doorX, doorY, existingSec)
     if CFG.ignore_lock then
         addLog("`2[Ignore Lock] `wMelewati setup lock/security, langsung mulai proses DF...")
         return ""
     end
     local sec = existingSec or inspectWorldSecurityState(doorX, doorY)
-    
-    if sec.legacy then
-        addLog("`e[Layout Lama] `wLock ada di kanan Main Door. World ini dibiarkan apa adanya.")
-        return ""
-    end
     if doorX < 1 or doorX > 98 or doorY < 2 then
         addLog("`4[Layout] `wMain Door terlalu mepet tepi world, layout tidak muat. Setup lock dilewati.")
         return ""
     end
 
-    local locksAlreadyPlaced = sec.all_ready or (sec.has_wl and sec.has_sl and sec.has_jammer and sec.has_blocker)
+    local locksAlreadyPlaced = sec.all_ready or (sec.has_wl and sec.has_sl and sec.has_jammer and sec.has_left_blocker)
     if locksAlreadyPlaced then
         addLog("`2[Lock Validasi] `wKunci world DF sudah terpasang lengkap (WL, Jammer, SL, Penghalang ada). Melewati pembuatan ulang.")
         if sendNotification then pcall(sendNotification, "Lock & Jammer sudah ada! Lanjut DF...") end
@@ -5129,13 +5164,13 @@ local function setupWorldLocks(doorX, doorY, existingSec)
 
         -- 2. Pastikan WL public
         if CFG.use_wl and sec.has_wl and CFG.wl_public then
-            local wlX = sec.wl_x or (doorX - 1)
-            local wlY = sec.wl_y or (doorY + 1)
-            validateAndEditWorldLock(wlX, wlY, true, math.max(0, wlX - 1), wlY)
+            local wlX = sec.wl_x or (doorX + 1)
+            local wlY = sec.wl_y or doorY
+            validateAndEditWorldLock(wlX, wlY, true, math.min(99, wlX + 1), wlY)
             safeSleep(200)
         end
 
-        -- 3. Cek Door ID (kiri-atas)
+        -- 3. Cek Door ID (pojok kanan: doorX + 1, doorY - 1)
         local activeDoorID = ""
         if CFG.use_id_door then
             activeDoorID = checkAndConfigureDoorID(doorX, doorY)
@@ -5144,28 +5179,26 @@ local function setupWorldLocks(doorX, doorY, existingSec)
         return activeDoorID
     end
 
-    -- JIKA BELUM TERPASANG LENGKAP: Pasang formasi standar asli Dirt Farm
-    setStatus("Setup Lock & Moat", string.format("Break dirt sekitar Main Door (%d, %d) sesuai standar asli Dirt Farm", doorX, doorY))
+    -- JIKA BELUM TERPASANG LENGKAP: Pasang formasi bentuk awal DF
+    setStatus("Setup Lock & Moat", string.format("Break dirt sekitar Main Door (%d, %d) sesuai bentuk awal DF", doorX, doorY))
 
-    -- Helper internal: hanya break jika bukan Bedrock, Main Door, atau Lock/Blocker yang sudah terpasang
     local function isKeptSecurityTile(tx, ty)
         if tx == doorX and ty == doorY then return true end
         if tx == doorX and ty == doorY + 1 then return true end
         if sec.has_sl and tx == doorX and ty == doorY - 1 then return true end
         if sec.has_wl and tx == sec.wl_x and ty == sec.wl_y then return true end
-        if sec.has_jammer and tx == doorX + 1 and ty == doorY - 1 then return true end
-        if sec.has_id_door and tx == doorX - 1 and ty == doorY - 1 then return true end
+        if sec.has_jammer and tx == doorX - 1 and ty == doorY - 1 then return true end
+        if sec.has_id_door and tx == doorX + 1 and ty == doorY - 1 then return true end
         if sec.has_left_blocker and tx == doorX - 1 and ty == doorY then return true end
-        if sec.has_right_blocker and tx == doorX + 1 and ty == doorY then return true end
         return false
     end
 
-    -- 0A. Break RING LUAR (Moat 1-tile Empty Air: fg=0 & bg=0) mengelilingi cluster Lock (termasuk kanan-atas & kanan-bawah WL)
+    -- 0A. Break RING LUAR (Moat 1-tile Empty Air) mengelilingi cluster Lock (termasuk kiri-bawah & kanan-bawah Bedrock)
     for my = doorY - 2, doorY + 2 do
         for mx = doorX - 2, doorX + 2 do
             local isOuterRing = (math.abs(mx - doorX) == 2 or math.abs(my - doorY) == 2)
-            local isRightBelow = (mx == doorX + 1 and my == doorY + 1)
-            if (isOuterRing or isRightBelow) and mx >= 0 and mx <= 99 and my >= 0 and my <= 59 then
+            local isCornerBelow = ((mx == doorX - 1 or mx == doorX + 1) and my == doorY + 1)
+            if (isOuterRing or isCornerBelow) and mx >= 0 and mx <= 99 and my >= 0 and my <= 59 then
                 if not isKeptSecurityTile(mx, my) then
                     local prefDir = (mx <= doorX) and -1 or 1
                     breakTileCompletely(mx, my, true, true, prefDir)
@@ -5178,52 +5211,33 @@ local function setupWorldLocks(doorX, doorY, existingSec)
     if CFG.use_blocker_door and not sec.has_left_blocker then
         breakTileCompletely(doorX - 1, doorY, true, true, -1)
     end
-    if CFG.use_blocker_door and not sec.has_right_blocker then
+    if CFG.use_wl and not sec.has_wl then
         breakTileCompletely(doorX + 1, doorY, true, true, 1)
     end
     if CFG.use_jammer and not sec.has_jammer then
-        breakTileCompletely(doorX + 1, doorY - 1, true, true, 1)
-    end
-    if CFG.use_wl and not sec.has_wl then
-        breakTileCompletely(doorX - 1, doorY + 1, true, true, -1)
+        breakTileCompletely(doorX - 1, doorY - 1, true, true, -1)
     end
     if not sec.has_sl then
         breakTileCompletely(doorX, doorY - 1, true, true, 1)
     end
     breakTileCompletely(doorX, doorY - 2, true, true, 1)
 
-    -- 1. House Entrance kiri & kanan
-    if CFG.use_blocker_door then
-        if not sec.has_left_blocker then
-            setStatus("Pasang Entrance Kiri", string.format("(%d, %d)", doorX - 1, doorY))
-            placeAndValidateSecurityTile(doorX - 1, doorY, CFG.blocker_door_itemid, "Entrance Kiri", math.max(0, doorX - 2), doorY)
-            safeSleep(200)
-        end
-        if not sec.has_right_blocker then
-            setStatus("Pasang Entrance Kanan", string.format("(%d, %d)", doorX + 1, doorY))
-            placeAndValidateSecurityTile(doorX + 1, doorY, CFG.blocker_door_itemid, "Entrance Kanan", math.min(99, doorX + 2), doorY)
-            safeSleep(200)
-        end
+    -- 1. Penghalang di kiri White Door (doorX - 1, doorY)
+    if CFG.use_blocker_door and not sec.has_left_blocker then
+        setStatus("Pasang Penghalang Kiri", string.format("(%d, %d)", doorX - 1, doorY))
+        placeAndValidateSecurityTile(doorX - 1, doorY, CFG.blocker_door_itemid, "Penghalang Kiri", math.max(0, doorX - 2), doorY)
+        safeSleep(200)
     end
 
-    -- 2. Signal Jammer di kanan-atas + punch 1x agar aktif
-    if CFG.use_jammer and not sec.has_jammer then
-        setStatus("Pasang Jammer", string.format("(%d, %d)", doorX + 1, doorY - 1))
-        if placeAndValidateSecurityTile(doorX + 1, doorY - 1, ITEM.JAMMER, "Signal Jammer", math.min(99, doorX + 2), doorY - 1) then
-            safeSleep(300)
-            sendRawAction(doorX + 1, doorY - 1, ITEM.PUNCH)
-            safeSleep(350)
-        end
-    end
-
-    -- 3. World Lock di bawah Entrance kiri
+    -- 2. World Lock di kanan White Door (doorX + 1, doorY)
     if CFG.use_wl then
-        local wlX, wlY = doorX - 1, doorY + 1
-        local standX = math.max(0, doorX - 2)
-        if sec.has_wl then
+        local wlX, wlY = doorX + 1, doorY
+        local standX = math.min(99, doorX + 2)
+        if sec.has_wl and sec.wl_x then
             wlX, wlY = sec.wl_x, sec.wl_y
+            standX = (wlX >= doorX) and math.min(99, wlX + 1) or math.max(0, wlX - 1)
         else
-            setStatus("Pasang WL", string.format("(%d, %d)", wlX, wlY))
+            setStatus("Pasang WL Kanan", string.format("(%d, %d)", wlX, wlY))
             placeAndValidateSecurityTile(wlX, wlY, ITEM.WORLD_LOCK, "World Lock (WL)", standX, wlY)
             safeSleep(200)
         end
@@ -5231,7 +5245,17 @@ local function setupWorldLocks(doorX, doorY, existingSec)
         safeSleep(200)
     end
 
-    -- 4. Pasang Door ID di kiri-atas
+    -- 3. Signal Jammer di kiri SL (doorX - 1, doorY - 1) + punch 1x agar aktif
+    if CFG.use_jammer and not sec.has_jammer then
+        setStatus("Pasang Jammer (Kiri SL)", string.format("(%d, %d)", doorX - 1, doorY - 1))
+        if placeAndValidateSecurityTile(doorX - 1, doorY - 1, ITEM.JAMMER, "Signal Jammer", math.max(0, doorX - 2), doorY - 1) then
+            safeSleep(300)
+            sendRawAction(doorX - 1, doorY - 1, ITEM.PUNCH)
+            safeSleep(350)
+        end
+    end
+
+    -- 4. Door ID di pojok kanan (doorX + 1, doorY - 1)
     local activeDoorID = ""
     if CFG.use_id_door then
         activeDoorID = checkAndConfigureDoorID(doorX, doorY)
@@ -6832,6 +6856,7 @@ local function startAutoDF()
         STATE.running = false
         STATE.paused  = false
         STATE.reconnecting = false
+        cleanupCheatTogglesOnStop()
         if editToggle then pcall(editToggle, "df_run_power", false) end
         setStatus("Berhenti", "Auto Dirt Farm berhenti.")
         if updatePowerStatusList then pcall(updatePowerStatusList) end
@@ -6840,6 +6865,7 @@ local function startAutoDF()
     if not okCoro then
         STATE.running = false
         STATE.paused  = false
+        cleanupCheatTogglesOnStop()
         if editToggle then pcall(editToggle, "df_run_power", false) end
         setStatus("Error Coroutine", tostring(errCoro))
         if updatePowerStatusList then pcall(updatePowerStatusList) end
@@ -7333,6 +7359,9 @@ local function registerNativeBorenStoreUI()
                 uiSetting:addChildToggle(sm, "Auto Reconnect", CFG.auto_reconnect, "df_auto_reconnect")
                 uiSetting:addChildToggle(sm, "Anti Lava", CFG.use_anti_lava, "df_anti_lava")
                 uiSetting:addChildToggle(sm, "ModFly", CFG.use_modfly, "df_modfly")
+                uiSetting:addChildToggle(sm, "GL Teleport (Direct FindPath)", CFG.use_gl_teleport ~= false, "df_gl_teleport")
+                uiSetting:addChildToggle(sm, "Fast Break (GL)", CFG.use_gl_fast_break ~= false, "df_gl_fast_break")
+                uiSetting:addChildToggle(sm, "Auto Farm Boost (No Break/Place)", CFG.use_gl_autofarm_boost ~= false, "df_gl_autofarm_boost")
             end
             if uiSetting.addChildSlider then
                 uiSetting:addChildSlider(sm, "Break Delay (ms)", 80, 400, math.max(80, math.min(400, math.floor(tonumber(CFG.delay_break) or 150))), 10, false, "df_delay_break")
@@ -7445,6 +7474,7 @@ local function handleUIValue(vtype, name, value)
             STATE.running = false
             STATE.paused = false
             STATE.reconnecting = false
+            cleanupCheatTogglesOnStop()
             setStatus("Stopping", "Menghentikan bot...")
             updatePowerStatusList()
         end
@@ -7453,6 +7483,7 @@ local function handleUIValue(vtype, name, value)
         STATE.running = false
         STATE.paused = false
         STATE.reconnecting = false
+        cleanupCheatTogglesOnStop()
         if editToggle then pcall(editToggle, "df_run_power", false) end
         setStatus("Stopping", "Bot dihentikan via tombol STOP.")
         updatePowerStatusList()
@@ -7986,6 +8017,12 @@ local function handleUIValue(vtype, name, value)
         CFG.use_anti_lava = toBoolVal(value)
     elseif name == "df_modfly" then
         CFG.use_modfly = toBoolVal(value)
+    elseif name == "df_gl_teleport" then
+        CFG.use_gl_teleport = toBoolVal(value)
+    elseif name == "df_gl_fast_break" then
+        CFG.use_gl_fast_break = toBoolVal(value)
+    elseif name == "df_gl_autofarm_boost" then
+        CFG.use_gl_autofarm_boost = toBoolVal(value)
     elseif name == "df_clear_sides" then
         CFG.clear_sides = toBoolVal(value)
     elseif name == "df_delay_sides" then
@@ -8170,6 +8207,7 @@ local ALL_UI_ALIASES = {
     "df_seed_thresh", "df_save_dirt", "df_save_cave", "df_save_lava", "df_save_rock", "df_save_lava_block",
     "df_use_custom_save", "df_pick_save_item", "df_btn_test_drop",
     "df_auto_collect", "df_collect_range", "df_auto_reconnect", "df_anti_lava", "df_modfly",
+    "df_gl_teleport", "df_gl_fast_break", "df_gl_autofarm_boost",
     "df_clear_sides", "df_delay_sides", "df_break_3_mode", "df_break_cave", "df_break_lava", "df_break_rock",
     "df_build_upper", "df_auto_farm", "df_max_plant_dirt",
     "df_use_platform", "df_pick_platform", "df_plat_left", "df_plat_right",
