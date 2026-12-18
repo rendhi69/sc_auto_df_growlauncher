@@ -1552,24 +1552,47 @@ local function editToggleAliases(aliases, state)
     end
 end
 
+local function isLocalPlayerReadyInWorld()
+    local w = getWorldNameSafe()
+    if w == "" or w == "EXIT" then return false end
+    if not getLocal then return false end
+    local ok, p = pcall(getLocal)
+    if (not ok) or (not p) then return false end
+    local hasCoords = (p.posX ~= nil and p.posY ~= nil) or (p.pos ~= nil)
+    local nid = tonumber(p.netID)
+    if (not hasCoords) and ((not nid) or nid < 0) then return false end
+    return true
+end
+
 local function setAutoCollectActive(enabled)
     if not editToggle then return end
     if enabled then
-        editToggleAliases({ "Anti Collect", "Anti-Collect", "AntiCollect", "cheat_anticollect", "cheat_anti_collect" }, false)
-        editToggleAliases({ "Auto Collect", "AutoCollect", "Auto Collects", "cheat_autocollect", "cheat_auto_collect" }, true)
-        local rangeVal = math.max(1, math.min(6, math.floor(tonumber(CFG.collect_range) or 3)))
-        for _, rAlias in ipairs({ "Auto Collect Range", "AutoCollectRange", "Collect Range", "cheat_config_autocollect_range", "cheat_autocollect_range" }) do
-            if editValue then pcall(editValue, rAlias, rangeVal) end
-            if setValue then pcall(setValue, rAlias, rangeVal) end
-        end
+        if not isLocalPlayerReadyInWorld() then return end
+        editToggleAliases({ "Anti Collect", "Anti-Collect" }, false)
+        editToggleAliases({ "Auto Collect", "AutoCollect" }, true)
     else
-        editToggleAliases({ "Auto Collect", "AutoCollect", "Auto Collects", "cheat_autocollect", "cheat_auto_collect" }, false)
-        editToggleAliases({ "Anti Collect", "Anti-Collect", "AntiCollect", "cheat_anticollect", "cheat_anti_collect" }, true)
+        editToggleAliases({ "Auto Collect", "AutoCollect" }, false)
+        editToggleAliases({ "Anti Collect", "Anti-Collect" }, true)
     end
+end
+
+local function cleanupCheatTogglesOnStop()
+    if not editToggle then return end
+    editToggleAliases({
+        "Auto Farm", "AutoFarm",
+        "Fast Break", "FastBreak",
+        "Auto Break", "AutoBreak", "Auto Farm Break",
+        "Auto Place", "AutoPlace", "Auto Farm Place",
+    }, false)
 end
 
 local function applyCheatToggles()
     if not editToggle then return end
+    if not isLocalPlayerReadyInWorld() then
+        -- Jangan aktifkan Auto Farm / Fast Break / Auto Collect saat di EXIT / loading warp (local 'p' nil di GL!)
+        cleanupCheatTogglesOnStop()
+        return
+    end
     if CFG.use_modfly or CFG.modfly then
         CFG.use_modfly = true
         CFG.modfly = true
@@ -1585,17 +1608,15 @@ local function applyCheatToggles()
     end
     if STATE.running then
         if CFG.use_gl_fast_break then
-            editToggleAliases({ "Fast Break", "FastBreak", "cheat_fastbreak", "cheat_fast_break" }, true)
+            editToggleAliases({ "Fast Break", "FastBreak" }, true)
         end
         if CFG.use_gl_autofarm_boost then
             -- Matikan Break & Place terlebih dahulu, baru nyalakan Auto Farm untuk ambil Fast Break-nya saja
             editToggleAliases({
                 "Auto Break", "AutoBreak", "Auto Farm Break",
                 "Auto Place", "AutoPlace", "Auto Farm Place",
-                "cheat_autofarm_break", "cheat_autofarm_place",
-                "cheat_config_autofarm_break", "cheat_config_autofarm_place",
             }, false)
-            editToggleAliases({ "Auto Farm", "AutoFarm", "cheat_autofarm", "cheat_auto_farm" }, true)
+            editToggleAliases({ "Auto Farm", "AutoFarm" }, true)
         end
     end
     if CFG.auto_collect and not STATE.saving_storage then
@@ -1604,16 +1625,6 @@ local function applyCheatToggles()
     else
         setAutoCollectActive(false)
     end
-end
-
-local function cleanupCheatTogglesOnStop()
-    if not editToggle then return end
-    editToggleAliases({
-        "Auto Farm", "AutoFarm", "cheat_autofarm", "cheat_auto_farm",
-        "Fast Break", "FastBreak", "cheat_fastbreak", "cheat_fast_break",
-        "Auto Break", "AutoBreak", "Auto Farm Break",
-        "Auto Place", "AutoPlace", "Auto Farm Place",
-    }, false)
 end
 
 -- ============================================================================
@@ -2273,9 +2284,12 @@ local function warpTo(worldName, doorID)
     worldName = worldName:upper():gsub("%s+", "")
     doorID = (doorID or ""):gsub("%s+", "")
 
-    -- Cek status koneksi: JANGAN spam packet warp jika player sedang offline / disconnect!
+    -- Matikan Auto Farm / Fast Break sebelum pindah world agar loop GL tidak error saat transisi
+    cleanupCheatTogglesOnStop()
+
+    -- Cek status koneksi: jika di EXIT (World Select), tetap kirim join_request untuk masuk world target
     local onlineInit, curInit = isPlayerOnlineInWorld()
-    if not onlineInit then
+    if (not onlineInit) and curInit ~= "EXIT" then
         addLog(string.format("[Warp Ditahan] Player sedang offline/disconnect (World: '%s'). Menunggu reconnect sebelum warp ke %s...", curInit, worldName))
         if ensureOnlineInWorld and not ensureOnlineInWorld(worldName, doorID) then
             return false
@@ -2292,7 +2306,7 @@ local function warpTo(worldName, doorID)
     while STATE.running and tries < 5 do
         if not waitIfPaused() then return false end
         local onlineNow, cur = isPlayerOnlineInWorld()
-        if not onlineNow then
+        if (not onlineNow) and cur ~= "EXIT" then
             addLog("[Warp Ditahan] Koneksi terputus saat proses warp! Menunggu reconnect...")
             if ensureOnlineInWorld and not ensureOnlineInWorld(worldName, doorID) then
                 return false
@@ -2301,16 +2315,18 @@ local function warpTo(worldName, doorID)
         end
 
         if cur ~= worldName then
+            cleanupCheatTogglesOnStop()
             sendPacket(3, "action|join_request\nname|" .. targetStr .. "\ninvitedWorld|0\n")
             safeSleep(CFG.delay_warp)
         else
             if doorID ~= "" and isOnMainDoor() then
+                cleanupCheatTogglesOnStop()
                 sendPacket(3, "action|join_request\nname|" .. worldName .. "|" .. doorID .. "\ninvitedWorld|0\n")
                 safeSleep(2500)
             end
             if getWorldNameSafe() == worldName then
                 STATE.current_world = worldName
-                applyCheatToggles()
+                if isLocalPlayerReadyInWorld() then applyCheatToggles() end
                 return true
             end
         end
@@ -2318,7 +2334,7 @@ local function warpTo(worldName, doorID)
     end
 
     STATE.current_world = getWorldNameSafe()
-    applyCheatToggles()
+    if isLocalPlayerReadyInWorld() then applyCheatToggles() end
     return STATE.current_world == worldName
 end
 
@@ -2354,7 +2370,7 @@ ensureOnlineInWorld = function(expectedWorld, expectedDoor)
     STATE.reconnecting = true
     setStatus("Menunggu Reconnect", "Disconnect terdeteksi! Menunggu game login kembali tanpa spam...")
     addLog("[Auto-Reconnect] Terputus dari server. Menunggu login kembali tanpa spam warp...")
-    applyCheatToggles()
+    cleanupCheatTogglesOnStop()
 
     local waitTicks = 0
     while STATE.running do
@@ -2370,9 +2386,9 @@ ensureOnlineInWorld = function(expectedWorld, expectedDoor)
             addLog(string.format("[Auto-Reconnect] Berhasil login kembali! Berada di world '%s'. Menstabilkan koneksi...", nowW))
             setStatus("Koneksi Pulih", "Menstabilkan koneksi game...")
             safeSleep(2500)
-            applyCheatToggles()
 
             if targetW ~= "" and nowW ~= targetW then
+                cleanupCheatTogglesOnStop()
                 setStatus("Auto Reconnect", "Masuk lagi ke world " .. targetW .. "...")
                 addLog("[Auto-Reconnect] Melanjutkan perjalanan menuju world target: " .. targetW)
                 local targetStr = (targetD ~= "") and (targetW .. "|" .. targetD) or targetW
@@ -2384,6 +2400,7 @@ ensureOnlineInWorld = function(expectedWorld, expectedDoor)
 
             STATE.reconnecting = false
             STATE.current_world = getWorldNameSafe()
+            if isLocalPlayerReadyInWorld() then applyCheatToggles() end
             addLog("[Auto-Reconnect] Siap melanjutkan pekerjaan di world " .. STATE.current_world .. "!")
             return true
         else
@@ -4665,13 +4682,16 @@ function _IO.quickScanCandidateWorld(candidate)
     if not candidate or candidate == "" then return false, "Nama world kosong" end
     candidate = candidate:upper():gsub("%s+", "")
 
-    -- Cek koneksi: jangan spam packet join_request jika offline
+    -- Cek koneksi: jika di EXIT (World Select), tetap lanjut warp kandidat world
     local onlineNow, curW = isPlayerOnlineInWorld()
-    if not onlineNow then
+    if (not onlineNow) and curW ~= "EXIT" then
         if ensureOnlineInWorld and not ensureOnlineInWorld() then
             return false, "Player offline / disconnect"
         end
     end
+
+    -- Matikan Auto Farm / Fast Break selama pindah world agar GL tidak index local 'p' = nil
+    cleanupCheatTogglesOnStop()
 
     -- Hitung batas waktu warp dinamis sesuai delay_warp player (minimal 7500 ms agar tidak timeout prematur)
     local warpDelay = math.max(4500, tonumber(CFG.delay_warp) or 4500)
@@ -6770,7 +6790,9 @@ local function processSingleWorld()
     STATE.world_ignore_lock = false
     STATE.saving_storage = false
     STATE.anti_take_active = false
-    setAutoCollectActive(CFG.auto_collect)
+    if isLocalPlayerReadyInWorld() then
+        applyCheatToggles()
+    end
 
     local secState = inspectWorldSecurityState(doorX, doorY)
     local activeDoorID = worldDoor or ""
@@ -6897,7 +6919,11 @@ local function startAutoDF()
         _IO.syncInputsFromGL()
         setStatus("Bot Berjalan", "Auto Dirt Farm by Boren Store aktif...")
         logInventoryDiagnostic({ ITEM.WORLD_LOCK, ITEM.SMALL_LOCK, ITEM.JAMMER, CFG.id_door_itemid, CFG.blocker_door_itemid }, "Start")
-        applyCheatToggles()
+        if isLocalPlayerReadyInWorld() then
+            applyCheatToggles()
+        else
+            cleanupCheatTogglesOnStop()
+        end
 
         while STATE.running do
             local ok, res = pcall(processSingleWorld)
@@ -8355,4 +8381,6 @@ end
 -- Mode Native GL: Menu utama menempel resmi di kategori "Boren Store" GrowLauncher.
 -- Otomatis terapkan cheat saat startup tanpa membuka popup dialog paksa.
 if STATE then STATE.show_mini_console = false end
-pcall(applyCheatToggles)
+if isLocalPlayerReadyInWorld() then
+    pcall(applyCheatToggles)
+end
