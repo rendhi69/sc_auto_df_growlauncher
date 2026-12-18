@@ -596,6 +596,11 @@ local STATE = {
     saving_storage          = false,
     anti_take_active        = false,
     world_ignore_lock       = false,
+    awaiting_verify_dialog  = false,
+    last_verify_text        = "",
+    sending_internal_dlg    = false,
+    last_server_cooldown_at = 0,
+    trash_cooldown_until    = {},
     df_dropped_spots        = {},
     error_logs              = {},
     error_count             = 0,
@@ -608,6 +613,7 @@ local STATE = {
     resume_world_override   = nil,
     resume_door_override    = nil,
     random_done_count       = 0,
+    gl_cheats_on            = {},
 }
 
 local refreshNativeDisplayLists -- forward declaration
@@ -1545,22 +1551,42 @@ local function isOnMainDoor()
     return false
 end
 
+local function isGLToggleOn(alias)
+    if not getValue then return nil end
+    local ok, v = pcall(getValue, 0, alias)
+    if ok then return v == true end
+    return nil
+end
+
 local function editToggleAliases(aliases, state)
     if not editToggle then return end
+    local want = (state == true)
     for _, alias in ipairs(aliases) do
-        pcall(editToggle, alias, state == true)
+        local shouldSend = want or (STATE.gl_cheats_on and STATE.gl_cheats_on[alias] == true) or (isGLToggleOn(alias) == true)
+        if shouldSend then
+            pcall(editToggle, alias, want)
+            if STATE.gl_cheats_on then
+                STATE.gl_cheats_on[alias] = want
+            end
+        end
     end
 end
 
 local function isLocalPlayerReadyInWorld()
     local w = getWorldNameSafe()
-    if w == "" or w == "EXIT" then return false end
+    if w == "" or w == "EXIT" or w == "NONE" then return false end
     if not getLocal then return false end
     local ok, p = pcall(getLocal)
     if (not ok) or (not p) then return false end
-    local hasCoords = (p.posX ~= nil and p.posY ~= nil) or (p.pos ~= nil)
+    local px = p.posX or (p.pos and p.pos.x)
+    local py = p.posY or (p.pos and p.pos.y)
+    local hasCoords = (px ~= nil and py ~= nil) and ((tonumber(px) or 0) > 0 or (tonumber(py) or 0) > 0)
     local nid = tonumber(p.netID)
-    if (not hasCoords) and ((not nid) or nid < 0) then return false end
+    if (not hasCoords) and ((not nid) or nid <= 0) then return false end
+    if getTile then
+        local okT, t = pcall(getTile, 0, 0)
+        if (not okT) or (t == nil) then return false end
+    end
     return true
 end
 
@@ -1571,8 +1597,16 @@ local function setAutoCollectActive(enabled)
         editToggleAliases({ "Anti Collect", "Anti-Collect" }, false)
         editToggleAliases({ "Auto Collect", "AutoCollect" }, true)
     else
+        if not isLocalPlayerReadyInWorld() then
+            -- Jangan picu callback GL saat di EXIT/login kecuali sebelumnya memang diaktifkan oleh bot
+            if not (STATE.gl_cheats_on and (STATE.gl_cheats_on["Auto Collect"] or STATE.gl_cheats_on["AutoCollect"])) then
+                return
+            end
+        end
         editToggleAliases({ "Auto Collect", "AutoCollect" }, false)
-        editToggleAliases({ "Anti Collect", "Anti-Collect" }, true)
+        if isLocalPlayerReadyInWorld() then
+            editToggleAliases({ "Anti Collect", "Anti-Collect" }, true)
+        end
     end
 end
 
@@ -1597,6 +1631,7 @@ local function applyCheatToggles()
         CFG.use_modfly = true
         CFG.modfly = true
         pcall(editToggle, "ModFly", true)
+        if STATE.gl_cheats_on then STATE.gl_cheats_on["ModFly"] = true end
     end
     if CFG.use_anti_lava or CFG.anti_lava then
         CFG.use_anti_lava = true
@@ -1632,9 +1667,9 @@ end
 -- ============================================================================
 
 local function isProtectedEnclosure(tx, ty, doorX, doorY)
-    if CFG.use_id_door and tx == 99 and ty == 0 then return true end
+    if CFG.use_id_door and tx == 0 and ty == 0 then return true end
     if not doorX or not doorY then return false end
-    -- Layout Awal DF (M = White Door / Main Door, D = Door ID di Kanan Atas World 99,0):
+    -- Layout Awal DF (M = White Door / Main Door, D = Door ID di Kiri Atas World 0,0):
     --   J  S  .     J = Signal Jammer (doorX-1, y-1), S = Small Lock (doorX, y-1)
     --   H  M  W     H = Penghalang (doorX-1, y), M = White Door, W = World Lock (doorX+1, y)
     --   .  B  .     B = Bedrock (doorX, y+1)
@@ -1646,7 +1681,7 @@ local function isProtectedEnclosure(tx, ty, doorX, doorY)
 end
 
 local function isInSecurityMoat(tx, ty, doorX, doorY)
-    if CFG.use_id_door and tx == 99 and ty == 0 then return true end
+    if CFG.use_id_door and tx == 0 and ty == 0 then return true end
     if not doorX or not doorY then return false end
     if (tx >= doorX - 2 and tx <= doorX + 2) and (ty >= doorY - 2 and ty <= doorY + 2) then
         return true
@@ -2412,17 +2447,112 @@ ensureOnlineInWorld = function(expectedWorld, expectedDoor)
     return false
 end
 
+local function waitForVerifyClear(actionLabel, maxWaitMs)
+    local limit = maxWaitMs or 25000
+    local elapsed = 0
+    local prevStatus = STATE.status_title or "Berjalan"
+    local msg = string.format("Konfirmasi '%s' di layar dulu! Bot dijeda agar tidak spam...", tostring(actionLabel or "Allow"))
+    setStatus("Menunggu Verifikasi", msg)
+    addLog("`e[Verifikasi] `w" .. msg)
+    if sendNotification then pcall(sendNotification, msg) end
+    while STATE.running and STATE.awaiting_verify_dialog and elapsed < limit do
+        if STATE.paused then
+            if not waitIfPaused() then break end
+        end
+        safeSleep(400)
+        elapsed = elapsed + 400
+    end
+    local stillPending = (STATE.awaiting_verify_dialog == true)
+    STATE.awaiting_verify_dialog = false
+    -- Beri jeda ekstra sesudah user Allow / timeout agar server tidak menolak paket berikutnya
+    safeSleep(900)
+    setStatus(prevStatus, "Melanjutkan setelah jeda verifikasi.")
+    return not stillPending
+end
+
 local function trashItem(itemID, count)
-    if count <= 0 then return end
+    if count <= 0 then return false end
+    local beforeCnt = getInvCount(itemID)
+    if beforeCnt <= 0 then return false end
+    local wantTrash = math.min(count, beforeCnt)
+
+    local nowSec = os.clock()
+    if STATE.trash_cooldown_until and STATE.trash_cooldown_until[itemID] and nowSec < STATE.trash_cooldown_until[itemID] then
+        return false
+    end
+
+    if ensureRuntimeHooks then ensureRuntimeHooks() end
+    local prevSuppress = STATE.suppress_dialog
+    STATE.awaiting_verify_dialog = false
     STATE.suppress_dialog = true
+    local prevSeq = STATE.last_dialog_seq or 0
+
     sendPacket(2, "action|trash\n|itemID|" .. tostring(itemID))
-    safeSleep(350)
-    sendPacket(2, string.format(
-        "action|dialog_return\ndialog_name|trash_item\nitemID|%d|\ncount|%d\n",
-        itemID, count
-    ))
+    local waited = 0
+    local gotDlg = false
+    while waited < 1200 and STATE.running do
+        safeSleep(50)
+        waited = waited + 50
+        if STATE.awaiting_verify_dialog then
+            STATE.suppress_dialog = prevSuppress
+            waitForVerifyClear("Allow Trash", 25000)
+            STATE.trash_cooldown_until[itemID] = os.clock() + 4
+            return false
+        end
+        if (STATE.last_dialog_seq or 0) > prevSeq then
+            gotDlg = true
+            break
+        end
+    end
+
+    local afterCnt = beforeCnt
+    STATE.sending_internal_dlg = true
+    if gotDlg then
+        local dName = tostring(STATE.last_dialog_name or "")
+        local raw = tostring(STATE.last_dialog_text or "")
+        if dName == "trash" or dName == "trash_item" or raw:lower():find("trash", 1, true) then
+            local pktStr = string.format(
+                "action|dialog_return\ndialog_name|%s\nitemID|%d|\ncount|%d\n",
+                (dName ~= "" and dName or "trash_item"), itemID, wantTrash
+            )
+            sendPacket(2, pktStr)
+        end
+    else
+        sendPacket(2, string.format(
+            "action|dialog_return\ndialog_name|trash_item\nitemID|%d|\ncount|%d\n",
+            itemID, wantTrash
+        ))
+    end
+    STATE.sending_internal_dlg = false
+
+    local wDec = 0
+    while wDec < 1200 and STATE.running do
+        safeSleep(60)
+        wDec = wDec + 60
+        if STATE.awaiting_verify_dialog then
+            STATE.suppress_dialog = prevSuppress
+            waitForVerifyClear("Allow Trash", 25000)
+            STATE.trash_cooldown_until[itemID] = os.clock() + 4
+            return false
+        end
+        local cur = getInvCount(itemID)
+        if cur < beforeCnt then
+            afterCnt = cur
+            break
+        end
+    end
+    STATE.suppress_dialog = prevSuppress
+    afterCnt = getInvCount(itemID)
+
+    if afterCnt >= beforeCnt then
+        -- Gagal trash (belum di-allow / cooldown): tahan trash selama 8 detik agar tidak spam tiap block!
+        STATE.trash_cooldown_until[itemID] = os.clock() + 8
+        addLog(string.format("`e[Trash Ditahan] `wBelum bisa trash %s (cek Allow Trash / cooldown). Jeda 8 detik...", resolveItemName(itemID)))
+        safeSleep(1200)
+        return false
+    end
     safeSleep(450)
-    STATE.suppress_dialog = false
+    return true
 end
 
 -- Forward declarations for World List editing helpers
@@ -2860,6 +2990,25 @@ local function openMiniConsoleDialog(errorsOnly)
     return false
 end
 
+local function isAllowVerifyDialog(dName, raw)
+    local dn = tostring(dName or ""):lower()
+    local low = tostring(raw or ""):lower()
+    local hasCountInput = low:find("add_text_input|count|", 1, true) ~= nil
+    if (dn == "drop" or dn == "drop_item" or dn == "trash" or dn == "trash_item") and hasCountInput then
+        return false
+    end
+    if dn == "lock_edit" or dn == "door_edit" or dn == "sign_edit" or dn == "popup" then
+        return false
+    end
+    if low:find("allow", 1, true) or low:find("verif", 1, true) or low:find("captcha", 1, true)
+        or low:find("confirm", 1, true) or low:find("security", 1, true) or low:find("trust", 1, true)
+        or low:find("2fa", 1, true) or low:find("warning", 1, true) or low:find("cannot", 1, true)
+        or low:find("can't", 1, true) then
+        return true
+    end
+    return (dn ~= "" and dn ~= "drop" and dn ~= "drop_item" and dn ~= "trash" and dn ~= "trash_item")
+end
+
 local function onVariantDialogHook(var, pkt)
     if not var then return end
     local ok, shouldBlock = pcall(function()
@@ -2870,8 +3019,24 @@ local function onVariantDialogHook(var, pkt)
             STATE.last_dialog_text = raw
             STATE.last_dialog_name = dName
             STATE.last_dialog_seq = (STATE.last_dialog_seq or 0) + 1
+            if isAllowVerifyDialog(dName, raw) then
+                STATE.awaiting_verify_dialog = true
+                STATE.last_verify_text = raw
+                -- JANGAN pernah sembunyikan dialog Verif / Allow Drop / Allow Trash dari user!
+                return false
+            end
             if STATE.suppress_dialog then
                 return true
+            end
+        elseif v1 == "OnTextOverlay" or v1 == "OnConsoleMessage" then
+            local txt = tostring(var.v2 or ""):lower()
+            if txt:find("allow", 1, true) or txt:find("verif", 1, true) or txt:find("please wait", 1, true)
+                or txt:find("too fast", 1, true) or txt:find("cannot drop", 1, true) or txt:find("can't drop", 1, true)
+                or txt:find("cannot trash", 1, true) or txt:find("can't trash", 1, true) then
+                STATE.last_server_cooldown_at = os.clock()
+                if txt:find("allow", 1, true) or txt:find("verif", 1, true) then
+                    STATE.awaiting_verify_dialog = true
+                end
             end
         end
         return false
@@ -2921,6 +3086,9 @@ local function onSendPacketDialogHook(arg1, arg2)
         end
         local fields = parseDialogReturnFields(pkt)
         local dName = fields.dialog_name or ""
+        if (not STATE.sending_internal_dlg) and (not dName:match("^boren_")) then
+            STATE.awaiting_verify_dialog = false
+        end
 
         if dName == "boren_world_mgr" or dName == "boren_paste_mgr" or dName == "boren_copy_mgr" then
             local btn = fields.buttonClicked or ""
@@ -3426,8 +3594,11 @@ end
 local function waitInvDecrease(itemID, beforeCnt, maxWaitMs)
     local waited = 0
     while waited < maxWaitMs do
-        safeSleep(40)
-        waited = waited + 40
+        safeSleep(50)
+        waited = waited + 50
+        if STATE.awaiting_verify_dialog then
+            return 0, getInvCount(itemID)
+        end
         local cur = getInvCount(itemID)
         if cur < beforeCnt then
             return beforeCnt - cur, cur
@@ -3437,11 +3608,11 @@ local function waitInvDecrease(itemID, beforeCnt, maxWaitMs)
     return math.max(0, beforeCnt - finalCnt), finalCnt
 end
 
--- Drop item mengutamakan API bawaan GrowLauncher (growtopia.confirmDropItem) agar seminim mungkin memicu dialog ganda, dengan fallback packet standar
+-- Drop item ramah anti-spam: jeda aman + tunggu bila server meminta Verif Allow Drop sebelum retry
 local function dropItemSafe(itemID, count)
     local beforeCnt = getInvCount(itemID)
     if beforeCnt <= 0 or count <= 0 then
-        return false, 0, beforeCnt
+        return false, 0, beforeCnt, false
     end
     local wantDrop = math.min(count, beforeCnt)
 
@@ -3449,22 +3620,39 @@ local function dropItemSafe(itemID, count)
     local prevAntiTake = STATE.anti_take_active
     STATE.anti_take_active = true
     setAutoCollectActive(false)
+    STATE.awaiting_verify_dialog = false
+
+    -- Jeda jika baru saja terkena cooldown/peringatan server
+    if STATE.last_server_cooldown_at and (os.clock() - STATE.last_server_cooldown_at) < 2.5 then
+        safeSleep(1600)
+    else
+        safeSleep(250)
+    end
 
     if growtopia and growtopia.confirmDropItem then
         pcall(growtopia.confirmDropItem, itemID, wantDrop)
-        local droppedNative, afterNative = waitInvDecrease(itemID, beforeCnt, 1400)
+        local droppedNative, afterNative = waitInvDecrease(itemID, beforeCnt, 2000)
+        if STATE.awaiting_verify_dialog then
+            waitForVerifyClear("Allow Drop", 25000)
+            local postV = getInvCount(itemID)
+            if postV < beforeCnt then
+                safeSleep(500)
+                STATE.anti_take_active = prevAntiTake
+                return true, beforeCnt - postV, postV, false
+            end
+            pcall(growtopia.confirmDropItem, itemID, math.min(wantDrop, postV))
+            local d2, a2 = waitInvDecrease(itemID, postV, 1800)
+            safeSleep(500)
+            STATE.anti_take_active = prevAntiTake
+            if d2 > 0 then return true, d2, a2, false end
+            return false, 0, a2, true
+        end
         if droppedNative > 0 then
+            safeSleep(450)
             STATE.anti_take_active = prevAntiTake
-            return true, droppedNative, afterNative
+            return true, droppedNative, afterNative, false
         end
-    end
-    if growtopia and growtopia.dropItem and wantDrop == 1 then
-        pcall(growtopia.dropItem, itemID)
-        local droppedOne, afterOne = waitInvDecrease(itemID, beforeCnt, 900)
-        if droppedOne > 0 then
-            STATE.anti_take_active = prevAntiTake
-            return true, droppedOne, afterOne
-        end
+        safeSleep(750)
     end
 
     local prevSuppress = STATE.suppress_dialog
@@ -3472,34 +3660,62 @@ local function dropItemSafe(itemID, count)
 
     local prevSeq = STATE.last_dialog_seq or 0
     sendPacket(2, "action|drop\n|itemID|" .. tostring(itemID))
-    safeSleep(180)
 
-    local dropped = 0
-    local afterCnt = beforeCnt
-    if STATE.runtime_hooks_installed and (STATE.last_dialog_seq or 0) > prevSeq then
-        local raw = STATE.last_dialog_text or ""
-        local dName = STATE.last_dialog_name or ""
-        if dName == "drop" or dName == "drop_item" or raw:find("drop", 1, true) then
-            local pktStr = buildDialogReturn(raw, "drop_item", nil, nil, { count = tostring(wantDrop) }, nil, nil)
-            sendPacket(2, pktStr)
-            dropped, afterCnt = waitInvDecrease(itemID, beforeCnt, 800)
+    local waitedDlg = 0
+    local gotDropDlg = false
+    while waitedDlg < 1100 and STATE.running do
+        safeSleep(50)
+        waitedDlg = waitedDlg + 50
+        if STATE.awaiting_verify_dialog then
+            STATE.suppress_dialog = prevSuppress
+            waitForVerifyClear("Allow Drop", 25000)
+            local postV = getInvCount(itemID)
+            STATE.anti_take_active = prevAntiTake
+            if postV < beforeCnt then return true, beforeCnt - postV, postV, false end
+            return false, 0, postV, true
+        end
+        if (STATE.last_dialog_seq or 0) > prevSeq then
+            gotDropDlg = true
+            break
         end
     end
 
-    if dropped <= 0 then
-        for _, dlgName in ipairs({ "drop_item", "drop" }) do
-            sendPacket(2, string.format(
-                "action|dialog_return\ndialog_name|%s\nitemID|%d|\ncount|%d\n",
-                dlgName, itemID, wantDrop
-            ))
-            dropped, afterCnt = waitInvDecrease(itemID, beforeCnt, 700)
-            if dropped > 0 then break end
+    local dropped = 0
+    local afterCnt = beforeCnt
+    if gotDropDlg then
+        local raw = STATE.last_dialog_text or ""
+        local dName = STATE.last_dialog_name or ""
+        if dName == "drop" or dName == "drop_item" or raw:lower():find("drop", 1, true) then
+            local pktStr = buildDialogReturn(raw, (dName ~= "" and dName or "drop_item"), nil, nil, { count = tostring(wantDrop) }, nil, nil)
+            STATE.sending_internal_dlg = true
+            sendPacket(2, pktStr)
+            STATE.sending_internal_dlg = false
+            dropped, afterCnt = waitInvDecrease(itemID, beforeCnt, 1200)
         end
+    elseif not STATE.awaiting_verify_dialog then
+        safeSleep(300)
+        STATE.sending_internal_dlg = true
+        sendPacket(2, string.format(
+            "action|dialog_return\ndialog_name|drop_item\nitemID|%d|\ncount|%d\n",
+            itemID, wantDrop
+        ))
+        STATE.sending_internal_dlg = false
+        dropped, afterCnt = waitInvDecrease(itemID, beforeCnt, 1100)
+    end
+
+    if STATE.awaiting_verify_dialog then
+        STATE.suppress_dialog = prevSuppress
+        waitForVerifyClear("Allow Drop", 25000)
+        local postV = getInvCount(itemID)
+        STATE.anti_take_active = prevAntiTake
+        if postV < beforeCnt then return true, beforeCnt - postV, postV, false end
+        return false, 0, postV, true
     end
 
     STATE.suppress_dialog = prevSuppress
     STATE.anti_take_active = prevAntiTake
-    return (dropped > 0), dropped, afterCnt
+    safeSleep(450)
+    return (dropped > 0), dropped, afterCnt, false
 end
 
 -- Wrench tile dan tunggu OnDialogRequest asli dari server lewat hook onvariant
@@ -3829,9 +4045,9 @@ local function inspectWorldSecurityState(doorX, doorY)
     info.has_right_blocker = false
     info.has_blocker = info.has_left_blocker
 
-    -- 5. Check Door ID di kanan atas world (99, 0)
+    -- 5. Check Door ID di kiri atas world (0, 0)
     do
-        local ok, t = pcall(getTile, 99, 0)
+        local ok, t = pcall(getTile, 0, 0)
         if ok and t and (t.fg == CFG.id_door_itemid or KNOWN_ID_DOOR_IDS[t.fg]) then
             info.has_id_door = true
         end
@@ -3918,18 +4134,14 @@ local function isDropTileOpen(tx, ty)
 end
 
 local function countStacksAtTile(tx, ty)
-    local objs = getWorldObjectsSafe()
-    if not objs then return 0 end
     local stacks = 0
-    for _, obj in pairs(objs) do
-        if obj and obj.pos then
-            local ox = math.floor((obj.pos.x + 10) / 32)
-            local oy = math.floor((obj.pos.y + 10) / 32)
-            if ox == tx and oy == ty then
-                stacks = stacks + 1
-            end
+    forEachWorldObject(function(_, _, _, objX, objY)
+        local ox = math.floor((objX + 10) / 32)
+        local oy = math.floor((objY + 10) / 32)
+        if ox == tx and oy == ty then
+            stacks = stacks + 1
         end
-    end
+    end)
     return stacks
 end
 
@@ -3951,7 +4163,9 @@ local function dropItemsAtOpenSpots(itemsToSave, anchorX, anchorY, minOffset, ma
     end
 
     local droppedTiles = {}
+    local abortedByVerify = false
     for _, itemID in ipairs(itemsToSave) do
+        if abortedByVerify then break end
         local beforeBP = getInvCount(itemID)
         local remaining = 0
         if isLocalDF then
@@ -3987,7 +4201,7 @@ local function dropItemsAtOpenSpots(itemsToSave, anchorX, anchorY, minOffset, ma
                         })
                         safeSleep(160)
 
-                        local okDrop, droppedNow, afterBP = dropItemSafe(itemID, remaining)
+                        local okDrop, droppedNow, afterBP, verifyBlocked = dropItemSafe(itemID, remaining)
                         if okDrop and droppedNow > 0 then
                             remaining = remaining - droppedNow
                             totalDroppedItem = totalDroppedItem + droppedNow
@@ -3997,9 +4211,15 @@ local function dropItemsAtOpenSpots(itemsToSave, anchorX, anchorY, minOffset, ma
                                 STATE.df_dropped_spots[dropKey] = true
                             end
                             addLog(string.format("%s OK: Drop %d %s (Sisa BP: %d) di (%d, %d)", isLocalDF and "Drop DF (BP 200)" or "Validasi BP", droppedNow, resolveItemName(itemID), afterBP, spot.dropX, anchorY))
+                            safeSleep(400)
                         else
                             failedTries = failedTries + 1
-                            addLog(string.format("Drop %s di (%d, %d) belum mengurangi BP (Stok BP: %d), pindah spot...", resolveItemName(itemID), spot.dropX, anchorY, afterBP))
+                            addLog(string.format("Drop %s di (%d, %d) tertahan (Stok BP: %d). Jeda anti-spam...", resolveItemName(itemID), spot.dropX, anchorY, afterBP))
+                            safeSleep(1500)
+                            if verifyBlocked or failedTries >= 2 then
+                                if verifyBlocked then abortedByVerify = true end
+                                break
+                            end
                         end
                     end
                 end
@@ -4481,23 +4701,24 @@ local function ensureToolsFromStorage(existingSec, returnWorld, returnDoor)
                             local cpx = (okP and p and (p.posX or (p.pos and p.pos.x))) or (spot.standX * 32)
                             local cpy = (okP and p and (p.posY or (p.pos and p.pos.y))) or (anchorY * 32)
                             sendPacketRaw(false, { type = 0, state = spot.faceState, x = cpx, y = cpy })
-                            safeSleep(160)
-                            local okDrop, droppedNow, afterBP = dropItemSafe(needID, excess)
+                            safeSleep(300)
+                            local okDrop, droppedNow, afterBP, verifyBlocked = dropItemSafe(needID, excess)
                             if okDrop and droppedNow > 0 then
                                 usedDropTiles[dKey] = true
                                 addLog(string.format("Drop sisa %s x%d di (%d,%d) [berdiri %d] -> BP pas: %d/%d", resolveItemName(needID), droppedNow, spot.dropX, anchorY, spot.standX, afterBP, reqAmt))
+                                safeSleep(450)
+                                break
+                            else
+                                addLog(string.format("Drop sisa %s tertahan (%s) -> hentikan retry agar tidak disconnect.", resolveItemName(needID), verifyBlocked and "Menunggu Allow Drop" or "Cooldown/Spot"))
+                                safeSleep(2000)
+                                if verifyBlocked then
+                                    STATE.anti_take_active = prevAntiTake
+                                    return
+                                end
+                                break
                             end
-                            safeSleep(180)
                         end
                     end
-                end
-
-                -- Fallback darurat bila semua spot samping terhalang
-                local remExcess = getInvCount(needID) - reqAmt
-                if remExcess > 0 then
-                    setAutoCollectActive(false)
-                    dropItemSafe(needID, remExcess)
-                    safeSleep(180)
                 end
             end
         end
@@ -4569,7 +4790,8 @@ local function ensureToolsFromStorage(existingSec, returnWorld, returnDoor)
                 end
             end
 
-            -- Tahap 2: Drop SEMUA kelebihan alat sekaligus di spot terbuka
+            -- Tahap 2: Jeda singkat setelah ambil lalu drop SEMUA kelebihan alat dengan aman
+            safeSleep(650)
             dropAllToolExcessInStorage()
 
             local missingAfter, doorHintAfter = collectMissingText()
@@ -5130,18 +5352,18 @@ local function checkAndConfigureDoorID(doorX, doorY)
     local targetID = tostring(CFG.door_id or "DF"):gsub("%s+", "")
     local targetLabel = tostring(CFG.door_label or targetID)
     if targetID == "" then return "" end
-    local dX, dY = 99, 0
-    local standX = 98
+    local dX, dY = 0, 0
+    local standX = 1
 
     local teleWait = math.max(300, tonumber(CFG.delay_tele_door) or 1500)
-    setStatus("Jeda Door ID", string.format("Jeda %d ms sebelum cek Door ID di kanan atas world (%d, %d)...", teleWait, dX, dY))
+    setStatus("Jeda Door ID", string.format("Jeda %d ms sebelum cek Door ID di kiri atas world (%d, %d)...", teleWait, dX, dY))
     safeSleep(teleWait)
     if CFG.use_modfly and editToggle then pcall(editToggle, "ModFly", true) end
     safeSleep(150)
     if isTileSafeToStand(standX, dY) then
         moveSafeTo(standX, dY)
     else
-        moveAdjacentSafe(dX, dY, -1)
+        moveAdjacentSafe(dX, dY, 1)
     end
 
     local ok0, t0 = pcall(getTile, dX, dY)
@@ -5152,8 +5374,8 @@ local function checkAndConfigureDoorID(doorX, doorY)
     local needPlace = (not ok0) or (not t0) or (t0.fg ~= CFG.id_door_itemid and not KNOWN_ID_DOOR_IDS[t0.fg])
 
     if needPlace then
-        setStatus("Pasang Door ID", string.format("Menaruh Door ID di kanan atas world (%d, %d)", dX, dY))
-        breakTileCompletely(dX, dY, true, false, -1)
+        setStatus("Pasang Door ID", string.format("Menaruh Door ID di kiri atas world (%d, %d)", dX, dY))
+        breakTileCompletely(dX, dY, true, false, 1)
         if not placeAndValidateSecurityTile(dX, dY, CFG.id_door_itemid, "Door ID", standX, dY) then return "" end
         safeSleep(300)
         validateAndEditDoorTile(dX, dY, targetID, targetLabel, standX, dY)
@@ -5168,7 +5390,7 @@ local function checkAndConfigureDoorID(doorX, doorY)
     end
 
     if idAlreadyMatching then
-        addLog(string.format("`2[Door ID Validasi] `wDoor ID di kanan atas (%d, %d) sudah terpasang & sesuai (ID='%s').", dX, dY, targetID))
+        addLog(string.format("`2[Door ID Validasi] `wDoor ID di kiri atas (%d, %d) sudah terpasang & sesuai (ID='%s').", dX, dY, targetID))
     else
         addLog(string.format("`e[Door ID Update] `oDoor ID di (%d, %d) belum sesuai. Mengatur ulang ke '%s'...", dX, dY, targetID))
         validateAndEditDoorTile(dX, dY, targetID, targetLabel, standX, dY)
@@ -5262,7 +5484,7 @@ local function setupWorldLocks(doorX, doorY, existingSec)
     setStatus("Setup Lock & Moat", string.format("Break dirt sekitar Main Door (%d, %d) sesuai bentuk awal DF", doorX, doorY))
 
     local function isKeptSecurityTile(tx, ty)
-        if CFG.use_id_door and tx == 99 and ty == 0 then return true end
+        if CFG.use_id_door and tx == 0 and ty == 0 then return true end
         if tx == doorX and ty == doorY then return true end
         if tx == doorX and ty == doorY + 1 then return true end
         if sec.has_sl and tx == doorX and ty == doorY - 1 then return true end
@@ -6921,8 +7143,6 @@ local function startAutoDF()
         logInventoryDiagnostic({ ITEM.WORLD_LOCK, ITEM.SMALL_LOCK, ITEM.JAMMER, CFG.id_door_itemid, CFG.blocker_door_itemid }, "Start")
         if isLocalPlayerReadyInWorld() then
             applyCheatToggles()
-        else
-            cleanupCheatTogglesOnStop()
         end
 
         while STATE.running do
@@ -6985,10 +7205,12 @@ updateTrashDisplayList = function()
     local tList = {}
     local items = getConfiguredTrashItemList()
     local thresh = math.max(10, tonumber(CFG.trash_threshold) or 150)
+    local inWorld = isLocalPlayerReadyInWorld()
     for _, id in ipairs(items) do
+        local bpLabel = inWorld and tostring(getInvCount(id)) or "-"
         table.insert(tList, {
             string.format("%s (ID: %d)", resolveItemName(id), id),
-            string.format("BP: %d | Auto-Trash >= %d", getInvCount(id), thresh)
+            string.format("BP: %s | Auto-Trash >= %d", bpLabel, thresh)
         })
     end
     if #tList == 0 then
@@ -8379,8 +8601,5 @@ if sendNotification then
 end
 
 -- Mode Native GL: Menu utama menempel resmi di kategori "Boren Store" GrowLauncher.
--- Otomatis terapkan cheat saat startup tanpa membuka popup dialog paksa.
+-- Cheat toggles (Fast Break / Auto Farm / Auto Collect / ModFly) hanya diaktifkan setelah Start di world.
 if STATE then STATE.show_mini_console = false end
-if isLocalPlayerReadyInWorld() then
-    pcall(applyCheatToggles)
-end
